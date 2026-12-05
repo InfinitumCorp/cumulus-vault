@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import os
+import sys
 import tarfile
 import tempfile
 import time
@@ -11,6 +12,34 @@ from pathlib import Path
 from . import crypto
 from .ledger import Ledger
 from .storage import Backend
+
+
+def _extract(tar: tarfile.TarFile, dest: Path) -> None:
+    """Safely extract a backup archive on every supported Python version.
+
+    The ``tar.extractall(..., filter="data")`` keyword and tarfile's
+    path-traversal hardening only exist on Python 3.12+; ``requires-python`` is
+    ``>=3.10`` and CI runs 3.10/3.12, where the keyword raises TypeError and the
+    stdlib does not check for ``..`` or absolute paths at all. So we do our own
+    safety pass that is correct on every version: refuse any member whose
+    resolved path escapes the destination and drop symlinks/hardlinks/devices
+    (special files) entirely.
+    """
+    dest = Path(dest).resolve()
+    for member in tar.getmembers():
+        if member.type == tarfile.DIRTYPE:
+            pass
+        elif member.type == tarfile.REGTYPE or member.type == tarfile.AREGTYPE:
+            # Refuse any path that resolves outside the destination.
+            target = (dest / member.name).resolve()
+            try:
+                target.relative_to(dest)
+            except ValueError:
+                raise ValueError(f"unsafe path in archive: {member.name!r}")
+        else:
+            # Symlinks, hardlinks, devices, fifos, sockets: blocked ("data" filter).
+            continue
+        tar.extract(member, dest)
 
 
 class Vault:
@@ -85,7 +114,7 @@ class Vault:
                 raise crypto.DecryptionError("restored data does not match the recorded digest")
             Path(dest).mkdir(parents=True, exist_ok=True)
             with tarfile.open(plain) as tar:
-                tar.extractall(dest, filter="data")  # blocks path traversal and special files
+                _extract(tar, dest)
         return entry
 
     # --- verification -----------------------------------------------------

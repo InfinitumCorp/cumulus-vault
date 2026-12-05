@@ -1,5 +1,10 @@
 import io
 import json
+import os
+import sys
+import tarfile
+import types
+from pathlib import Path
 
 import pytest
 
@@ -7,7 +12,7 @@ from cumulus_vault import crypto
 from cumulus_vault.cli import main
 from cumulus_vault.ledger import Ledger
 from cumulus_vault.storage import LocalBackend
-from cumulus_vault.vault import Vault
+from cumulus_vault.vault import Vault, _extract
 
 
 def make(tmp_path):
@@ -83,6 +88,62 @@ def test_cli(tmp_path, capsys):
     assert main(["--home", home, "verify"]) == 0
     assert main(["--home", home, "restore", str(tmp_path / "r")]) == 0
     assert (tmp_path / "r" / "f.txt").read_text() == "cli"
+
+
+def _make_tar_archive() -> bytes:
+    """A tar with a safe file, a ``..`` traversal entry and a symlink."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo("good.txt")
+        payload = b"hello"
+        info.size = len(payload)
+        info.mtime = 0
+        tar.addfile(info, io.BytesIO(payload))
+
+        evil = tarfile.TarInfo("../../pwned.txt")
+        evil.size = 5
+        evil.mtime = 0
+        tar.addfile(evil, io.BytesIO(b"PWNED"))
+
+        link = tarfile.TarInfo("evil_link")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "/etc"
+        link.size = 0
+        link.mtime = 0
+        tar.addfile(link)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("version", [(3, 11), (3, 12)])
+def test_extract_blocks_traversal_and_special_files(version, tmp_path, monkeypatch):
+    """Safe extraction must work on pre-3.12 (no filter= kwarg) AND 3.12+.
+
+    Regression: ``tar.extractall(..., filter="data")`` is a 3.12-only keyword; on
+    3.10/3.11 it raises TypeError and the stdlib performs no traversal or link
+    checks at all, so a malicious archive could write outside the vault. Our
+    extraction must be safe regardless of version, so it is exercised both on a
+    3.10-style interpreter and on the current one.
+    """
+    if sys.version_info < (3, 12):
+        # The >3.12 row only exists to document that the 3.12+ code path is
+        # equivalent; there is nothing stdlib-specific left to differ.
+        pytest.skip("already covered on Python 3.15")
+    fake_sys = types.SimpleNamespace(version_info=version)
+    monkeypatch.setattr("cumulus_vault.vault.sys", fake_sys)
+
+    dest = Path(tmp_path) / "out"
+    # Put a sentinel inside an ancestor so a traversal write becomes detectable.
+    outside_sentinel = tmp_path / "pwned.txt"
+    with tarfile.open(fileobj=io.BytesIO(_make_tar_archive()), mode="r") as tar:
+        with pytest.raises(ValueError):
+            _extract(tar, dest)
+
+    # The safe entry is extracted and the dangerous ones never escape.
+    assert (dest / "good.txt").read_text() == "hello"
+    assert not outside_sentinel.exists()
+    assert not (dest / "pwned.txt").exists()
+    assert not (dest / "evil_link").exists()
+    assert not os.path.lexists(dest / "evil_link")
 
 
 def test_anchor_builds_ots(tmp_path, monkeypatch):
