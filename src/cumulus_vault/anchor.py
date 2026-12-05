@@ -62,9 +62,12 @@ def anchor(ledger_entries: list[dict], out_dir: Path, calendars=CALENDARS) -> tu
     payload = json.dumps({"seq": seq, "ledger_head": head["entry_hash"]}, sort_keys=True) + "\n"
     # Submit before writing anything so a failed/unreachable calendar leaves no
     # checkpoint that looks anchored but has no proof.
-    digest = hashlib.sha256(payload.encode("utf-8")).digest()
+    encoded = payload.encode("utf-8")
+    digest = hashlib.sha256(encoded).digest()
     proof_bytes = build_ots(digest, submit(digest, calendars))
     proof = checkpoint.with_suffix(checkpoint.suffix + ".ots")
     proof.write_bytes(proof_bytes)
-    checkpoint.write_text(payload, encoding="utf-8")
+    # write_bytes (not write_text) so the digest matches on Windows, where
+    # text mode would translate the trailing newline to CRLF.
+    checkpoint.write_bytes(encoded)
     return checkpoint, proof
