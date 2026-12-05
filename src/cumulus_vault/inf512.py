@@ -9,8 +9,8 @@ the vendored Node reference in a cross-language parity test.
   - AES-256-GCM for records/messages/tokens/config (alg 1),
   - AES-256-XTS + HMAC-SHA-512 for files/volumes/local DBs >= 16 bytes (alg 2),
   - HKDF-SHA-512 subkeys, HMAC-SHA-512 authentication, SHA-512.
-Argon2id password derivation is optional (needs ``argon2-cffi``); the reference repo's
-Node path bundles Argon2id, but this port does not add a dependency — see HAS_ARGON2.
+Argon2id password derivation uses the native implementation in ``cryptography`` >= 44
+(no extra dependency).
 
 Envelope (frozen, from third_party/inf512-v1/src/format.ts):
     header(8) = "INF5" | version=1 | alg | kdf=1 | flags=0
@@ -31,14 +31,8 @@ from typing import TypedDict  # noqa: F401 - exported for typing of _TestOverrid
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-
-try:  # optional: only needed for argon2id_master()
-    from argon2.low_level import Type, hash_secret_raw
-
-    HAS_ARGON2 = True
-except ImportError:  # pragma: no cover - exercised via the skip guard in tests
-    HAS_ARGON2 = False
 
 # --- envelope constants (frozen; keep byte-identical to format.ts) ------------
 MAGIC = b"INF5"
@@ -216,20 +210,17 @@ def open_xts(master: bytes, info: str, env: bytes) -> bytes:
     return xts_raw(okm[:64], body[t0:t0 + XTS_TWEAK_LEN], body[t0 + XTS_TWEAK_LEN:], False)
 
 
-# --- passwords (optional dependency) ---------------------------------------------
+# --- passwords ----------------------------------------------------------------------
 def argon2id_master(password: bytes, salt: bytes, info: str,
                     memory_kib: int = 65536, passes: int = 3, parallelism: int = 1) -> bytes:
     """Argon2id (RFC 9106) to a 64-byte master via HKDF-SHA-512.
 
-    Requires ``argon2-cffi`` (pip install argon2-cffi); raises RuntimeError otherwise.
+    Uses the native implementation in ``cryptography`` >= 44.
     """
-    if not HAS_ARGON2:
-        raise RuntimeError("argon2-cffi is required for argon2id_master(); pip install argon2-cffi")
     if len(salt) < 16:
         raise Inf5Error("salt must be >= 16 bytes")
-    tag = hash_secret_raw(secret=password, salt=salt, time_cost=passes,
-                          memory_cost=memory_kib, parallelism=parallelism,
-                          hash_len=64, type=Type.ID)
+    tag = Argon2id(salt=salt, length=64, iterations=passes, lanes=parallelism,
+                   memory_cost=memory_kib).derive(password)
     return hkdf_sha512(tag, salt, info, MASTER_LEN)
 
 

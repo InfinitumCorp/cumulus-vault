@@ -83,7 +83,6 @@ def test_xts_envelope_kat(vectors):
         assert I.open_xts(H(v["master"]), v["info"], H(v["envelope"])) == H(v["plaintext"])
 
 
-@pytest.mark.skipif(not I.HAS_ARGON2, reason="argon2-cffi not installed")
 def test_argon2id_master_kat(vectors):
     v = vectors["argon2idMaster"][0]
     m = I.argon2id_master(H(v["password"]), H(v["salt"]), v["info"],
