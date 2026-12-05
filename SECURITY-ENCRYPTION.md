@@ -50,8 +50,9 @@ upstream commit `6d7b7751354059ee594cf3635e9cdf07780da371`); the Python port liv
   and *when*, not the contents.
 - **Searchable fields / indexes**: none exist in this product.
 - **Argon2id passphrases**: the Python port implements Argon2id → 64-byte master
-  (`argon2id_master`, optional `argon2-cffi`) but nothing in cvault derives keys from
-  passphrases today — `derive_key` scrypt remains for opening legacy archives only.
+  (`argon2id_master`, via the native implementation in `cryptography` ≥ 44) but nothing
+  in cvault derives keys from passphrases today — `derive_key` scrypt remains for opening
+  legacy archives only.
 - **Keys in a compromised process**, memory disclosure, side channels beyond constant-time
   MAC comparison, and third-party internals (Lighthouse, OpenTimestamps).
 - **WebCrypto**: no browser component exists in this repo; per house rules XTS is never
