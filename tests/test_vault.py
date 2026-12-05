@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import struct
 import tarfile
 import threading
@@ -45,6 +46,29 @@ def test_truncation_and_tamper_detected():
     bad[40] ^= 1
     with pytest.raises(crypto.DecryptionError):
         crypto.decrypt_stream(key, io.BytesIO(bytes(bad)), io.BytesIO())
+
+
+class _NonSeekable:
+    """Minimal pipe-like reader: no peek, no seek, no tell."""
+
+    def __init__(self, data: bytes):
+        self._f = io.BytesIO(data)
+
+    def read(self, n: int = -1) -> bytes:
+        return self._f.read(n)
+
+
+def test_decrypt_works_on_non_seekable_stream():
+    key = crypto.generate_key()
+    data = b"y" * (crypto.CHUNK + 5)
+    enc = io.BytesIO()
+    h1 = crypto.encrypt_stream(key, io.BytesIO(data), enc)
+    out = io.BytesIO()
+    assert crypto.decrypt_stream(key, _NonSeekable(enc.getvalue()), out) == h1
+    assert out.getvalue() == data
+    raw = enc.getvalue()
+    with pytest.raises(crypto.DecryptionError):
+        crypto.decrypt_stream(key, _NonSeekable(raw[:-1]), io.BytesIO())
 
 
 def test_rejects_oversized_chunk_length():
@@ -345,6 +369,187 @@ def test_ots_proof_parses_with_reference_client():
     proof = anc.build_ots(digest, stamps)
     parsed = DetachedTimestampFile.deserialize(BytesDeserializationContext(proof))
     assert parsed.file_digest == digest
+    # Both calendar responses must survive the fork (not just the last one).
+    seen, stack = set(), [parsed.timestamp]
+    while stack:
+        node = stack.pop()
+        seen.update(str(a) for a in node.attestations)
+        stack.extend(node.ops.values())
+    assert seen == {
+        "PendingAttestation('https://a.example')",
+        "PendingAttestation('https://b.example')",
+    }
+
+
+def test_local_put_is_atomic_for_concurrent_readers(tmp_path, monkeypatch):
+    """A ``get`` racing a ``put`` of the same content must never observe a
+    truncated blob. Regression: ``put`` truncated the target in place, so a
+    concurrent restore/verify could fail to decrypt a half-written file."""
+    backend = LocalBackend(tmp_path / "store")
+    src = tmp_path / "blob"
+    data = os.urandom(256 * 1024)
+    src.write_bytes(data)
+    ref = backend.put(src)
+
+    real_copy = shutil.copyfileobj
+    started, release = threading.Event(), threading.Event()
+    writer_ident = []
+
+    def slow_copy(srcf, dstf, *a, **k):
+        dstf.write(srcf.read(100 * 1024))
+        if threading.get_ident() == writer_ident[0]:
+            started.set()
+            assert release.wait(5)
+        real_copy(srcf, dstf, *a, **k)
+
+    def write_blob():
+        writer_ident.append(threading.get_ident())
+        backend.put(src)
+
+    monkeypatch.setattr(shutil, "copyfileobj", slow_copy)
+    writer = threading.Thread(target=write_blob)
+    writer.start()
+    assert started.wait(5)
+    # The rewrite is stalled half-way; the published ref must still be whole.
+    got = tmp_path / "got"
+    backend.get(ref, got)
+    assert got.read_bytes() == data
+    release.set()
+    writer.join()
+
+    assert (backend.root / ref).read_bytes() == data
+    assert list(backend.root.glob(".put-*")) == []
+
+
+def test_local_put_streams_large_file(tmp_path, monkeypatch):
+    """The encrypted blob must not be slurped whole into memory for hashing."""
+    backend = LocalBackend(tmp_path / "store")
+    src = tmp_path / "blob"
+    src.write_bytes(b"z" * 100)
+
+    class NoReadBytes(Path):
+        def read_bytes(self):  # pragma: no cover - would fail the test if hit
+            raise AssertionError("read_bytes used")
+
+    path = NoReadBytes(src)
+    ref = backend.put(path)
+    assert (backend.root / ref).read_bytes() == b"z" * 100
+
+
+def test_init_survives_short_writes(tmp_path, monkeypatch):
+    """A single short ``os.write`` used to leave a truncated key file, and
+    every later backup then failed inside the cipher."""
+    real_write = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: real_write(fd, bytes(data)[:7]))
+    v = Vault(tmp_path / "home", LocalBackend(tmp_path / "home" / "store"))
+    v.init()
+    assert len(v.key_path.read_bytes()) == 32
+    (tmp_path / "f").write_text("x")
+    v.backup(tmp_path / "f")
+    v.restore(tmp_path / "out")
+    assert (tmp_path / "out" / "f").read_text() == "x"
+
+
+def test_init_removes_partial_key_on_failure(tmp_path, monkeypatch):
+    real_write = os.write
+    failed = []
+
+    def maybe_short(fd, data):
+        if not failed:
+            real_write(fd, bytes(data)[:5])
+            failed.append(True)
+            raise OSError("disk full")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", maybe_short)
+    v = Vault(tmp_path / "home", LocalBackend(tmp_path / "home" / "store"))
+    with pytest.raises(OSError):
+        v.init()
+    assert not v.key_path.exists()
+    v.init()  # a retry must be able to create the key
+    assert len(v.key_path.read_bytes()) == 32
+
+
+def test_corrupt_short_key_is_reported(tmp_path):
+    v = make(tmp_path)
+    v.key_path.write_bytes(b"short")
+    (tmp_path / "f").write_text("x")
+    with pytest.raises(ValueError, match="corrupt vault key"):
+        v.backup(tmp_path / "f")
+
+
+def test_ledger_recovers_from_torn_append(tmp_path, monkeypatch):
+    """A failed partial write used to leave a torn line that made every later
+    ``entries()`` call (and thus every append) fail to parse the ledger."""
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("1")
+    v.backup(tmp_path / "f")
+
+    real_write = os.write
+    calls = []
+
+    def flaky(fd, data):
+        if not calls:
+            calls.append(True)
+            real_write(fd, bytes(data)[:10])
+            raise OSError("disk full")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", flaky)
+    with pytest.raises(OSError):
+        v.ledger.append({"type": "test"})
+    monkeypatch.undo()
+
+    assert len(v.ledger.entries()) == 1  # the torn bytes were rolled back
+    v.ledger.append({"type": "test"})
+    assert v.ledger.verify()[0]
+
+
+def test_ledger_ignores_and_repairs_torn_tail(tmp_path):
+    """A crash between the partial write and the rollback leaves no newline at
+    EOF; readers must ignore it and the next append must not glue onto it."""
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("1")
+    v.backup(tmp_path / "f")
+    with open(v.ledger.path, "ab") as f:
+        f.write(b'{"type": "half')
+
+    assert len(v.ledger.entries()) == 1
+    assert v.ledger.verify()[0]
+    v.ledger.append({"type": "test"})
+    assert len(v.ledger.entries()) == 2
+    assert v.ledger.verify()[0]
+
+
+def test_read_salt_validates_header():
+    salt = b"s" * 16
+    assert crypto.read_salt(io.BytesIO(crypto.MAGIC + salt + b"n" * 8)) == salt
+    with pytest.raises(crypto.DecryptionError, match="truncated"):
+        crypto.read_salt(io.BytesIO(crypto.MAGIC + b"s" * 4))
+
+
+def test_short_base_nonce_reports_truncation():
+    key = crypto.generate_key()
+    raw = crypto.MAGIC + b"s" * 16 + b"b" * 3
+    with pytest.raises(crypto.DecryptionError, match="truncated"):
+        crypto.decrypt_stream(key, io.BytesIO(raw), io.BytesIO())
+
+
+def test_extract_restores_legacy_contiguous_regular_file(tmp_path):
+    """CONTTYPE is still a regular file; the type tuple used to drop it."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        info = tarfile.TarInfo("cont.txt")
+        info.type = tarfile.CONTTYPE
+        info.size = 2
+        info.mtime = 0
+        tar.addfile(info, io.BytesIO(b"hi"))
+    buf.seek(0)
+
+    dest = tmp_path / "out"
+    with tarfile.open(fileobj=buf) as tar:
+        _extract(tar, dest)
+    assert (dest / "cont.txt").read_bytes() == b"hi"
 
 
 def test_anchor_builds_ots(tmp_path, monkeypatch):
