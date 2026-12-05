@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 MAGIC = b"CVAULT01"
 CHUNK = 1 << 20  # 1 MiB plaintext per chunk
+MAX_CT = CHUNK + 16  # ciphertext adds a 16-byte Poly1305 tag
 
 
 class DecryptionError(Exception):
@@ -79,6 +80,11 @@ def decrypt_stream(key: bytes, src: BinaryIO, dst: BinaryIO) -> str:
         if len(hdr) < 4:
             raise DecryptionError("archive truncated")
         (n,) = struct.unpack(">I", hdr)
+        # A chunk can never exceed CHUNK plaintext bytes plus the 16-byte tag;
+        # rejecting larger lengths stops a crafted header from forcing a
+        # multi-gigabyte allocation.
+        if n > MAX_CT:
+            raise DecryptionError(f"chunk too large: {n} bytes")
         ct = src.read(n)
         if len(ct) != n:
             raise DecryptionError("archive truncated")
