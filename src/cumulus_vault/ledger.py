@@ -115,8 +115,11 @@ class Ledger:
         return entry
 
     def verify(self) -> tuple[bool, str]:
+        entries = self.entries()
         prev = GENESIS
-        for i, e in enumerate(self.entries()):
+        for i, e in enumerate(entries):
+            if not isinstance(e, dict):
+                return False, f"entry {i}: not an object"
             if e.get("seq") != i:
                 return False, f"entry {i}: sequence mismatch"
             if e.get("prev_hash") != prev:
@@ -124,4 +127,4 @@ class Ledger:
             if _digest(e) != e.get("entry_hash"):
                 return False, f"entry {i}: contents altered"
             prev = e["entry_hash"]
-        return True, f"{len(self.entries())} entries verified"
+        return True, f"{len(entries)} entries verified"

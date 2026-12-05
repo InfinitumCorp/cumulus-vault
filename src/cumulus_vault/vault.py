@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import io
 import os
 import tarfile
 import tempfile
@@ -123,13 +122,16 @@ class Vault:
 
     # --- restore ----------------------------------------------------------
     def _find(self, seq: int | None) -> dict:
-        backups = [e for e in self.ledger.entries() if e["type"] == "backup"]
+        backups = [
+            e for e in self.ledger.entries()
+            if isinstance(e, dict) and e.get("type") == "backup"
+        ]
         if not backups:
             raise LookupError("no backups recorded")
         if seq is None:
             return backups[-1]
         for e in backups:
-            if e["seq"] == seq:
+            if e.get("seq") == seq:
                 return e
         raise LookupError(f"no backup with seq {seq}")
 

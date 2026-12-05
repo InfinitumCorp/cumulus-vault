@@ -606,6 +606,20 @@ def test_ledger_ignores_and_repairs_torn_tail(tmp_path):
     assert v.ledger.verify()[0]
 
 
+def test_ledger_verify_reports_non_object_entry(tmp_path):
+    """A JSON array (or other non-object) line used to make verify raise
+    AttributeError instead of reporting the tampering."""
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("1")
+    v.backup(tmp_path / "f")
+    with open(v.ledger.path, "a") as f:
+        f.write("[1, 2]\n")
+
+    assert v.ledger.verify()[0] is False
+    res = v.verify(record=False)  # must report, not raise
+    assert res["ledger_ok"] is False
+
+
 def test_ledger_keeps_complete_entry_missing_its_newline(tmp_path):
     """A record fully written except for the terminator was committed; it must
     not be lost, and the next append must not be glued onto it."""
