@@ -678,6 +678,49 @@ def test_extract_restores_legacy_contiguous_regular_file(tmp_path):
     assert (dest / "cont.txt").read_bytes() == b"hi"
 
 
+def test_submit_posts_digest_and_skips_bad_calendars(monkeypatch):
+    import requests
+
+    from cumulus_vault import anchor as anc
+
+    calls = []
+
+    class Response:
+        def __init__(self, ok=True, content=b"proof"):
+            self.ok = ok
+            self.content = content
+
+    def post(url, **kw):
+        calls.append((url, kw))
+        if "down" in url:
+            raise requests.RequestException("offline")
+        if "error" in url:
+            return Response(ok=False)
+        if "empty" in url:
+            return Response(content=b"")
+        return Response()
+
+    monkeypatch.setattr(anc.requests, "post", post)
+    calendars = ["https://down/", "https://error", "https://empty", "https://good/"]
+    assert anc.submit(b"digest", calendars) == [b"proof"]
+    assert [c[0] for c in calls] == [c.rstrip("/") + "/digest" for c in calendars]
+    assert calls[0][1]["data"] == b"digest"
+    assert calls[0][1]["headers"]["Accept"] == "application/vnd.opentimestamps.v1"
+
+
+def test_submit_raises_when_all_calendars_fail(monkeypatch):
+    import requests
+
+    from cumulus_vault import anchor as anc
+
+    def post(url, **kw):
+        raise requests.RequestException("offline")
+
+    monkeypatch.setattr(anc.requests, "post", post)
+    with pytest.raises(RuntimeError, match="no OpenTimestamps calendar"):
+        anc.submit(b"digest", ["https://a", "https://b"])
+
+
 def test_anchor_leaves_no_checkpoint_when_calendars_fail(tmp_path, monkeypatch):
     """A failed submit must not leave a checkpoint that looks anchored."""
     from cumulus_vault import anchor as anc
