@@ -1,6 +1,7 @@
 """Backup, restore and verification workflows."""
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import tarfile
@@ -35,7 +36,10 @@ def _extract(tar: tarfile.TarFile, dest: Path) -> None:
             target.relative_to(dest)
         except ValueError:
             raise ValueError(f"unsafe path in archive: {member.name!r}")
-        if member.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+        # ``isreg``/``isdir`` cover the legacy contiguous type and GNU sparse
+        # files too; the previous type tuple silently dropped those regular
+        # files instead of restoring them.
+        if member.isreg() or member.isdir():
             tar.extract(member, dest)
         # Anything else (symlinks, hardlinks, devices, fifos, sockets) is
         # blocked ("data" filter).
@@ -61,13 +65,30 @@ class Vault:
         except FileExistsError:
             raise FileExistsError(f"key already exists: {self.key_path}") from None
         try:
-            os.write(fd, crypto.generate_key())
-        finally:
-            os.close(fd)
+            try:
+                # A single os.write can be short (signals, edge cases); a short
+                # key file would make every later backup fail in the cipher.
+                view = memoryview(crypto.generate_key())
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except BaseException:
+            # Don't leave a truncated key behind that a retry would treat as an
+            # existing (but unusable) vault.
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.key_path)
+            raise
         return self.key_path
 
     def _key(self) -> bytes:
-        return self.key_path.read_bytes()
+        key = self.key_path.read_bytes()
+        if len(key) != 32:
+            raise ValueError(
+                f"corrupt vault key (expected 32 bytes, got {len(key)}): {self.key_path}"
+            )
+        return key
 
     # --- backup -----------------------------------------------------------
     def backup(self, source: Path, label: str | None = None) -> dict:
@@ -77,7 +98,9 @@ class Vault:
         # rejected as unsafe. Use a concrete directory name for both.
         arcname = source.name
         if not arcname or arcname in (".", ".."):
-            arcname = source.resolve().name
+            # A filesystem root resolves to an empty name too; "root" keeps the
+            # archive free of absolute and empty member names.
+            arcname = source.resolve().name or "root"
         with tempfile.TemporaryDirectory() as td:
             tar_path = Path(td) / "payload.tar"
             with tarfile.open(tar_path, "w") as tar:
