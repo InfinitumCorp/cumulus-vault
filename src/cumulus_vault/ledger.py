@@ -24,36 +24,49 @@ class Ledger:
     def __init__(self, path: Path):
         self.path = Path(path)
 
+    def _drop_torn_tail(self, data: bytes) -> bytes:
+        """Drop an unparseable unterminated tail (crash, disk full, a cut
+        multi-byte character). A complete record that merely lost its newline
+        is kept; it was fully written. Bytes are handled directly because a
+        torn character also breaks ``read_text``."""
+        cut = data.rfind(b"\n") + 1
+        if cut >= len(data) or not data[cut:].strip():
+            return data
+        try:
+            json.loads(data[cut:].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return data[:cut]
+        return data
+
     def entries(self) -> list[dict]:
         if not self.path.exists():
             return []
-        text = self.path.read_text()
-        lines = text.split("\n")
-        # A final fragment without its newline is a torn write (crash, disk
-        # full). Ignore it instead of failing every reader forever.
-        if lines and lines[-1] != "":
-            lines.pop()
-        return [json.loads(line) for line in lines if line.strip()]
+        data = self._drop_torn_tail(self.path.read_bytes())
+        return [
+            json.loads(line)
+            for line in data.decode("utf-8").split("\n")
+            if line.strip()
+        ]
 
-    def _truncate_torn_tail(self) -> None:
-        """Drop a partial trailing line left by an interrupted append.
+    def _repair_tail(self) -> None:
+        """Make the file newline-terminated before appending.
 
-        Must be called under the lock, before the new record is appended;
-        otherwise the next record would be concatenated onto the fragment.
+        Must be called under the lock, before the new record is written;
+        otherwise the record would be concatenated onto the fragment.
         """
         try:
-            size = self.path.stat().st_size
+            data = self.path.read_bytes()
         except FileNotFoundError:
             return
-        if not size:
+        if not data or data.endswith(b"\n"):
             return
-        with open(self.path, "rb") as f:
-            f.seek(size - 1)
-            if f.read(1) == b"\n":
-                return
-        data = self.path.read_bytes()
-        with open(self.path, "r+b") as f:
-            f.truncate(data.rfind(b"\n") + 1)
+        kept = self._drop_torn_tail(data)
+        if len(kept) < len(data):
+            with open(self.path, "r+b") as f:
+                f.truncate(len(kept))
+        else:
+            with open(self.path, "ab") as f:
+                f.write(b"\n")
 
     @contextlib.contextmanager
     def _lock(self):
@@ -73,7 +86,7 @@ class Ledger:
 
     def append(self, record: dict) -> dict:
         with self._lock():
-            self._truncate_torn_tail()
+            self._repair_tail()
             entries = self.entries()
             entry = dict(record)
             entry["seq"] = len(entries)

@@ -606,6 +606,33 @@ def test_ledger_ignores_and_repairs_torn_tail(tmp_path):
     assert v.ledger.verify()[0]
 
 
+def test_ledger_keeps_complete_entry_missing_its_newline(tmp_path):
+    """A record fully written except for the terminator was committed; it must
+    not be lost, and the next append must not be glued onto it."""
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("1")
+    v.backup(tmp_path / "f")
+    v.ledger.path.write_bytes(v.ledger.path.read_bytes().rstrip(b"\n"))
+
+    assert len(v.ledger.entries()) == 1
+    v.ledger.append({"type": "test"})
+    assert len(v.ledger.entries()) == 2
+    assert v.ledger.verify()[0]
+
+
+def test_ledger_handles_tail_cut_inside_multibyte_char(tmp_path):
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("1")
+    v.backup(tmp_path / "f")
+    with open(v.ledger.path, "ab") as f:
+        f.write(b'{"label": "\xc3')  # first byte of a 2-byte UTF-8 character
+
+    assert len(v.ledger.entries()) == 1
+    v.ledger.append({"type": "test"})
+    assert len(v.ledger.entries()) == 2
+    assert v.ledger.verify()[0]
+
+
 def test_read_salt_validates_header():
     salt = b"s" * 16
     assert crypto.read_salt(io.BytesIO(crypto.MAGIC + salt + b"n" * 8)) == salt
