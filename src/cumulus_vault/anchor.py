@@ -55,11 +55,16 @@ def anchor(ledger_entries: list[dict], out_dir: Path, calendars=CALENDARS) -> tu
     if not ledger_entries:
         raise LookupError("ledger is empty; nothing to anchor")
     head = ledger_entries[-1]
+    seq = int(head["seq"])
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint = out_dir / f"checkpoint-{head['seq']:06d}.json"
-    checkpoint.write_text(json.dumps({"seq": head["seq"], "ledger_head": head["entry_hash"]}, sort_keys=True) + "\n")
-    digest = hashlib.sha256(checkpoint.read_bytes()).digest()
+    checkpoint = out_dir / f"checkpoint-{seq:06d}.json"
+    payload = json.dumps({"seq": seq, "ledger_head": head["entry_hash"]}, sort_keys=True) + "\n"
+    # Submit before writing anything so a failed/unreachable calendar leaves no
+    # checkpoint that looks anchored but has no proof.
+    digest = hashlib.sha256(payload.encode("utf-8")).digest()
+    proof_bytes = build_ots(digest, submit(digest, calendars))
     proof = checkpoint.with_suffix(checkpoint.suffix + ".ots")
-    proof.write_bytes(build_ots(digest, submit(digest, calendars)))
+    proof.write_bytes(proof_bytes)
+    checkpoint.write_text(payload, encoding="utf-8")
     return checkpoint, proof

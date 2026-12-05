@@ -552,6 +552,20 @@ def test_extract_restores_legacy_contiguous_regular_file(tmp_path):
     assert (dest / "cont.txt").read_bytes() == b"hi"
 
 
+def test_anchor_leaves_no_checkpoint_when_calendars_fail(tmp_path, monkeypatch):
+    """A failed submit must not leave a checkpoint that looks anchored."""
+    from cumulus_vault import anchor as anc
+
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("1")
+    v.backup(tmp_path / "f")
+    monkeypatch.setattr(anc, "submit", lambda d, c=None: (_ for _ in ()).throw(RuntimeError("offline")))
+    out = tmp_path / "anchors"
+    with pytest.raises(RuntimeError):
+        anc.anchor(v.ledger.entries(), out)
+    assert list(out.iterdir()) == []
+
+
 def test_anchor_builds_ots(tmp_path, monkeypatch):
     from cumulus_vault import anchor as anc
 
