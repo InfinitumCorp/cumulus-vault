@@ -62,8 +62,11 @@ def read_salt(src: BinaryIO) -> bytes:
     head = src.read(len(MAGIC) + 16)
     if head[: len(MAGIC)] != MAGIC:
         raise DecryptionError("not a Cumulus Vault archive")
+    salt = head[len(MAGIC):]
+    if len(salt) != 16:
+        raise DecryptionError("archive truncated")
     src.seek(0)
-    return head[len(MAGIC):]
+    return salt
 
 
 def decrypt_stream(key: bytes, src: BinaryIO, dst: BinaryIO) -> str:
@@ -71,12 +74,19 @@ def decrypt_stream(key: bytes, src: BinaryIO, dst: BinaryIO) -> str:
     aead = ChaCha20Poly1305(key)
     if src.read(len(MAGIC)) != MAGIC:
         raise DecryptionError("not a Cumulus Vault archive")
-    src.read(16)
+    # Validate the header lengths: a short nonce would otherwise surface as a
+    # raw ValueError from the cipher instead of a DecryptionError.
+    if len(src.read(16)) != 16:
+        raise DecryptionError("archive truncated")
     base = src.read(8)
+    if len(base) != 8:
+        raise DecryptionError("archive truncated")
     h = hashlib.sha256()
     i = 0
+    # Look one chunk header ahead to find the final chunk. This needs neither
+    # ``peek`` nor ``seek``, so pipes and sockets work too.
+    hdr = src.read(4)
     while True:
-        hdr = src.read(4)
         if len(hdr) < 4:
             raise DecryptionError("archive truncated")
         (n,) = struct.unpack(">I", hdr)
@@ -88,20 +98,15 @@ def decrypt_stream(key: bytes, src: BinaryIO, dst: BinaryIO) -> str:
         ct = src.read(n)
         if len(ct) != n:
             raise DecryptionError("archive truncated")
-        final = src.peek(1)[:1] == b"" if hasattr(src, "peek") else _at_eof(src)
+        nxt = src.read(4)
+        final = not nxt
         try:
             pt = aead.decrypt(_nonce(base, i), ct, b"final" if final else b"")
         except Exception as e:  # InvalidTag
             raise DecryptionError("authentication failed: wrong key or tampered data") from e
         h.update(pt)
         dst.write(pt)
-        i += 1
         if final:
             return h.hexdigest()
-
-
-def _at_eof(f: BinaryIO) -> bool:
-    pos = f.tell()
-    b = f.read(1)
-    f.seek(pos)
-    return b == b""
+        hdr = nxt
+        i += 1
