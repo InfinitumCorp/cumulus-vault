@@ -68,7 +68,8 @@ def test_backup_restore_verify(tmp_path):
 
 
 def test_backup_current_directory_gets_a_label(tmp_path, monkeypatch):
-    """``Path(".").name`` is empty; the label must still be meaningful."""
+    """``Path(".").name`` is empty; the label must still be meaningful and the
+    backup restorable under a concrete directory name."""
     work = tmp_path / "work"
     work.mkdir()
     (work / "a.txt").write_text("hi")
@@ -76,6 +77,24 @@ def test_backup_current_directory_gets_a_label(tmp_path, monkeypatch):
     v = make(tmp_path)
     e = v.backup(Path("."))
     assert e["label"] == "work"
+    v.restore(tmp_path / "out")
+    assert (tmp_path / "out" / "work" / "a.txt").read_text() == "hi"
+
+
+def test_backup_parent_directory_restores(tmp_path, monkeypatch):
+    """Archiving ``..`` literally produced an unrestorable member name."""
+    parent = tmp_path / "proj"
+    work = parent / "work"
+    work.mkdir(parents=True)
+    (parent / "top.txt").write_text("t")
+    (work / "inner.txt").write_text("i")
+    monkeypatch.chdir(work)
+    v = make(tmp_path)
+    e = v.backup(Path(".."))
+    assert e["label"] == "proj"
+    v.restore(tmp_path / "out")
+    assert (tmp_path / "out" / "proj" / "top.txt").read_text() == "t"
+    assert (tmp_path / "out" / "proj" / "work" / "inner.txt").read_text() == "i"
 
 
 def test_ledger_tamper_detected(tmp_path):

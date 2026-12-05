@@ -72,10 +72,16 @@ class Vault:
     # --- backup -----------------------------------------------------------
     def backup(self, source: Path, label: str | None = None) -> dict:
         source = Path(source)
+        # ``.`` has an empty name and ``..`` would be archived literally as
+        # ``..``, which resolves outside the restore destination and is then
+        # rejected as unsafe. Use a concrete directory name for both.
+        arcname = source.name
+        if not arcname or arcname in (".", ".."):
+            arcname = source.resolve().name
         with tempfile.TemporaryDirectory() as td:
             tar_path = Path(td) / "payload.tar"
             with tarfile.open(tar_path, "w") as tar:
-                tar.add(source, arcname=source.name)
+                tar.add(source, arcname=arcname)
             enc_path = Path(td) / "payload.cvault"
             with open(tar_path, "rb") as src, open(enc_path, "wb") as dst:
                 plain_sha = crypto.encrypt_stream(self._key(), src, dst)
@@ -83,8 +89,7 @@ class Vault:
             size = enc_path.stat().st_size
         return self.ledger.append({
             "type": "backup",
-            # ``Path(".").name`` is empty; fall back to the resolved directory.
-            "label": label or source.name or source.resolve().name,
+            "label": label or arcname or "root",
             "source": str(source.resolve()),
             "backend": self.backend.name,
             "ref": ref,
