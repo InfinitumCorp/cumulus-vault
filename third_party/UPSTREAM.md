@@ -1,11 +1,15 @@
-# Vendored upstream
+# Vendored upstream: infinitum-crypto (inf512-v1)
 
-- Repo: `InfinitumCorp/infinitum-crypto`, branch `feat/inf512-v1`
-- Upstream commit: `6d7b7751354059ee594cf3635e9cdf07780da371` ("Add README and SECURITY-ENCRYPTION.md")
-- Copied **byte-identical**: `src/{format,node,web,index}.ts`, `vectors/inf512-v1.json`,
-  `README.md`, `SECURITY-ENCRYPTION.md` → `third_party/inf512-v1/`.
-- The vectors file is the frozen contract for the envelope
-  `INF5|1|alg|kdf|flags|salt|nonce-or-tweak|ct|tag-or-mac`. Do not edit any of it.
-- The TypeScript here is the reference. cumulus-vault is Python; the port lives in
-  `src/cumulus_vault/inf5.py` and is tested to reproduce `vectors/inf512-v1.json` exactly,
-  plus a cross-language parity test that shells out to `node` against these sources.
+- Upstream repo: `InfinitumCorp/infinitum-crypto`, branch `feat/inf512-v1`
+- Upstream commit SHA: `6d7b7751354059ee594cf3635e9cdf07780da371`
+  ("Add README and SECURITY-ENCRYPTION.md")
+- Vendored paths: `src/` (TypeScript reference), `vectors/inf512-v1.json` (frozen KAT),
+  `README.md`, `SECURITY-ENCRYPTION.md`
+- Copied byte-identical (`diff -r` verified). **Do not edit vendored files.**
+  The envelope format is frozen; vectors are the cross-language contract.
+- The Python port lives in `src/cumulus_vault/inf512.py`, reproduces every vector
+  exactly and is cross-checked against the Node reference build
+  (enforced by tests/test_inf512.py).
+- Note: an earlier commit also dropped these files flat into
+  `third_party/inf512-v1/*.ts`; the canonical copies are the ones under `src/`
+  matching upstream's own layout.
