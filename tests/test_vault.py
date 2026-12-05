@@ -1,9 +1,9 @@
 import io
 import json
 import os
-import sys
+import struct
 import tarfile
-import types
+import threading
 from pathlib import Path
 
 import pytest
@@ -46,6 +46,14 @@ def test_truncation_and_tamper_detected():
         crypto.decrypt_stream(key, io.BytesIO(bytes(bad)), io.BytesIO())
 
 
+def test_rejects_oversized_chunk_length():
+    """A crafted 4 GiB length must be rejected before reading that much."""
+    key = crypto.generate_key()
+    raw = crypto.MAGIC + b"s" * 16 + b"n" * 8 + struct.pack(">I", crypto.MAX_CT + 1) + b"x"
+    with pytest.raises(crypto.DecryptionError, match="too large"):
+        crypto.decrypt_stream(key, io.BytesIO(raw), io.BytesIO())
+
+
 def test_backup_restore_verify(tmp_path):
     src = tmp_path / "docs"
     src.mkdir()
@@ -56,6 +64,17 @@ def test_backup_restore_verify(tmp_path):
     assert (tmp_path / "out" / "docs" / "a.txt").read_text() == "hello"
     res = v.verify()
     assert res["ledger_ok"] and res["restore_ok"] and res["backup_seq"] == e["seq"]
+
+
+def test_backup_current_directory_gets_a_label(tmp_path, monkeypatch):
+    """``Path(".").name`` is empty; the label must still be meaningful."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "a.txt").write_text("hi")
+    monkeypatch.chdir(work)
+    v = make(tmp_path)
+    e = v.backup(Path("."))
+    assert e["label"] == "work"
 
 
 def test_ledger_tamper_detected(tmp_path):
@@ -70,6 +89,64 @@ def test_ledger_tamper_detected(tmp_path):
     v.ledger.path.write_text("\n".join(lines) + "\n")
     ok, msg = v.ledger.verify()
     assert not ok and "altered" in msg
+
+
+def test_concurrent_appends_keep_chain_intact(tmp_path):
+    """Concurrent writers must not reuse ``seq``/``prev_hash`` (the read-then-
+    append in ``Ledger.append`` is a race without the file lock)."""
+    try:
+        import fcntl  # noqa: F401
+    except ImportError:
+        pytest.skip("no advisory file locking on this platform")
+
+    v = make(tmp_path)
+    ledger = v.ledger
+    n = 25
+    barrier = threading.Barrier(n)
+    errors = []
+
+    def worker():
+        try:
+            barrier.wait()
+            ledger.append({"type": "test"})
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    entries = ledger.entries()
+    assert sorted(e["seq"] for e in entries) == list(range(n))
+    assert ledger.verify()[0]
+
+
+def test_concurrent_init_creates_one_key(tmp_path):
+    """Check-then-write in ``init`` is a TOCTOU; O_EXCL must let exactly one
+    caller create the key and report the rest as already existing."""
+    v = Vault(tmp_path / "home", LocalBackend(tmp_path / "home" / "store"))
+    results = []
+    barrier = threading.Barrier(2)
+
+    def worker():
+        barrier.wait()
+        try:
+            v.init()
+            results.append("ok")
+        except FileExistsError:
+            results.append("exists")
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sorted(results) == ["exists", "ok"]
+    assert len(v.key_path.read_bytes()) == 32
 
 
 def test_wrong_key_fails_verify(tmp_path):
@@ -114,36 +191,93 @@ def _make_tar_archive() -> bytes:
     return buf.getvalue()
 
 
-@pytest.mark.parametrize("version", [(3, 11), (3, 12)])
-def test_extract_blocks_traversal_and_special_files(version, tmp_path, monkeypatch):
-    """Safe extraction must work on pre-3.12 (no filter= kwarg) AND 3.12+.
-
-    Regression: ``tar.extractall(..., filter="data")`` is a 3.12-only keyword; on
-    3.10/3.11 it raises TypeError and the stdlib performs no traversal or link
-    checks at all, so a malicious archive could write outside the vault. Our
-    extraction must be safe regardless of version, so it is exercised both on a
-    3.10-style interpreter and on the current one.
-    """
-    if sys.version_info < (3, 12):
-        # The >3.12 row only exists to document that the 3.12+ code path is
-        # equivalent; there is nothing stdlib-specific left to differ.
-        pytest.skip("already covered on Python 3.15")
-    fake_sys = types.SimpleNamespace(version_info=version)
-    monkeypatch.setattr("cumulus_vault.vault.sys", fake_sys)
-
-    dest = Path(tmp_path) / "out"
-    # Put a sentinel inside an ancestor so a traversal write becomes detectable.
-    outside_sentinel = tmp_path / "pwned.txt"
+def test_extract_blocks_traversal_and_special_files(tmp_path):
+    """Safe extraction must work on pre-3.12 (no ``filter=`` kwarg) and safe
+    there: on 3.10/3.11 the stdlib performs no traversal or link checks at all,
+    so an unsafe member could write outside the vault. The manual safety pass
+    must reject it with our own ValueError regardless of interpreter."""
+    dest = Path(tmp_path) / "a" / "out"
     with tarfile.open(fileobj=io.BytesIO(_make_tar_archive()), mode="r") as tar:
         with pytest.raises(ValueError):
             _extract(tar, dest)
-
     # The safe entry is extracted and the dangerous ones never escape.
     assert (dest / "good.txt").read_text() == "hello"
-    assert not outside_sentinel.exists()
+    assert not (Path(tmp_path) / "pwned.txt").exists()
     assert not (dest / "pwned.txt").exists()
     assert not (dest / "evil_link").exists()
     assert not os.path.lexists(dest / "evil_link")
+
+
+def test_extract_blocks_directory_traversal(tmp_path):
+    """A directory member that escapes the destination must be refused too.
+
+    Regression: the safety pass only validated regular files, so on 3.10/3.11 a
+    ``../../escaped`` directory entry was silently created outside the vault."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        d = tarfile.TarInfo("../../escaped_dir")
+        d.type = tarfile.DIRTYPE
+        d.mtime = 0
+        tar.addfile(d)
+        f = tarfile.TarInfo("good.txt")
+        f.size = 2
+        f.mtime = 0
+        tar.addfile(f, io.BytesIO(b"hi"))
+
+    buf.seek(0)
+    dest = Path(tmp_path) / "a" / "out"
+    with tarfile.open(fileobj=buf, mode="r") as tar:
+        with pytest.raises(ValueError):
+            _extract(tar, dest)
+    assert not (Path(tmp_path) / "escaped_dir").exists()
+
+
+def test_extract_rejects_absolute_member(tmp_path):
+    """An absolute member path would otherwise be written over its absolute
+    location instead of into the destination."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        f = tarfile.TarInfo(str(tmp_path / "absolute.txt"))
+        f.size = 2
+        f.mtime = 0
+        tar.addfile(f, io.BytesIO(b"hi"))
+    buf.seek(0)
+    dest = Path(tmp_path) / "a" / "out"
+    with tarfile.open(fileobj=buf, mode="r") as tar:
+        with pytest.raises(ValueError):
+            _extract(tar, dest)
+
+
+def test_restore_rejects_malicious_archive_end_to_end(tmp_path):
+    """A malicious payload, even one validly encrypted with the vault key,
+    cannot write outside the destination during restore. Regression for the
+    portable safe-extraction fix."""
+    v = make(tmp_path)
+
+    # An attacker with the vault key crafts a payload tar that escapes `dest`.
+    malicious = _make_tar_archive()
+    enc = io.BytesIO()
+    plain_sha = crypto.encrypt_stream(v._key(), io.BytesIO(malicious), enc)
+    blob = tmp_path / "malicious.cvault"
+    blob.write_bytes(enc.getvalue())
+    ref = v.backend.put(blob)
+    v.ledger.append({
+        "type": "backup",
+        "label": "evil",
+        "source": str(tmp_path / "evil"),
+        "backend": "local",
+        "ref": ref,
+        "plaintext_sha256": plain_sha,
+        "encrypted_bytes": blob.stat().st_size,
+        "created_at": 0,
+    })
+
+    dest = tmp_path / "a" / "out"
+    with pytest.raises(ValueError):
+        v.restore(dest)
+    # Nothing escaped the destination.
+    assert not (tmp_path / "pwned.txt").exists()
+    assert not (dest / "evil_link").exists()
 
 
 def test_anchor_builds_ots(tmp_path, monkeypatch):
