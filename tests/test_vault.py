@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -278,6 +279,53 @@ def test_restore_rejects_malicious_archive_end_to_end(tmp_path):
     # Nothing escaped the destination.
     assert not (tmp_path / "pwned.txt").exists()
     assert not (dest / "evil_link").exists()
+
+
+def test_extract_safe_nested_paths(tmp_path):
+    """The stricter validation must not reject ordinary nested members."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        d = tarfile.TarInfo("sub")
+        d.type = tarfile.DIRTYPE
+        d.mtime = 0
+        tar.addfile(d)
+        f = tarfile.TarInfo("sub/a.txt")
+        f.size = 2
+        f.mtime = 0
+        tar.addfile(f, io.BytesIO(b"hi"))
+    buf.seek(0)
+    dest = Path(tmp_path) / "out"
+    dest.mkdir()
+    with tarfile.open(fileobj=buf, mode="r") as tar:
+        _extract(tar, dest)
+    assert (dest / "sub" / "a.txt").read_bytes() == b"hi"
+
+
+def test_ots_proof_parses_with_reference_client():
+    """The hand-rolled .ots serialization must be readable by the official
+    OpenTimestamps library. Skipped when that optional package is absent."""
+    ots = pytest.importorskip("opentimestamps")
+    from opentimestamps.core.notary import PendingAttestation
+    from opentimestamps.core.serialize import (
+        BytesDeserializationContext,
+        StreamSerializationContext,
+    )
+    from opentimestamps.core.timestamp import DetachedTimestampFile, Timestamp
+
+    import cumulus_vault.anchor as anc
+
+    digest = hashlib.sha256(b"checkpoint").digest()
+    stamps = []
+    for url in ("https://a.example", "https://b.example"):
+        ts = Timestamp(digest)
+        ts.attestations.add(PendingAttestation(url))
+        sink = io.BytesIO()
+        ts.serialize(StreamSerializationContext(sink))
+        stamps.append(sink.getvalue())
+
+    proof = anc.build_ots(digest, stamps)
+    parsed = DetachedTimestampFile.deserialize(BytesDeserializationContext(proof))
+    assert parsed.file_digest == digest
 
 
 def test_anchor_builds_ots(tmp_path, monkeypatch):
