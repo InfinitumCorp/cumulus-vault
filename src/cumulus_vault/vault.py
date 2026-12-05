@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import io
 import os
-import sys
 import tarfile
 import tempfile
 import time
@@ -27,19 +26,19 @@ def _extract(tar: tarfile.TarFile, dest: Path) -> None:
     """
     dest = Path(dest).resolve()
     for member in tar.getmembers():
-        if member.type == tarfile.DIRTYPE:
-            pass
-        elif member.type == tarfile.REGTYPE or member.type == tarfile.AREGTYPE:
-            # Refuse any path that resolves outside the destination.
-            target = (dest / member.name).resolve()
-            try:
-                target.relative_to(dest)
-            except ValueError:
-                raise ValueError(f"unsafe path in archive: {member.name!r}")
-        else:
-            # Symlinks, hardlinks, devices, fifos, sockets: blocked ("data" filter).
-            continue
-        tar.extract(member, dest)
+        # Refuse any path that resolves outside the destination. This has to
+        # cover *every* member type, not just regular files: a directory entry
+        # such as ``../../etc`` would otherwise be created outside ``dest`` on
+        # interpreters where the stdlib performs no filtering at all.
+        target = (dest / member.name).resolve()
+        try:
+            target.relative_to(dest)
+        except ValueError:
+            raise ValueError(f"unsafe path in archive: {member.name!r}")
+        if member.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+            tar.extract(member, dest)
+        # Anything else (symlinks, hardlinks, devices, fifos, sockets) is
+        # blocked ("data" filter).
 
 
 class Vault:
@@ -54,10 +53,17 @@ class Vault:
     # --- keys -------------------------------------------------------------
     def init(self) -> Path:
         self.home.mkdir(parents=True, exist_ok=True)
-        if self.key_path.exists():
-            raise FileExistsError(f"key already exists: {self.key_path}")
-        self.key_path.write_bytes(crypto.generate_key())
-        os.chmod(self.key_path, 0o600)
+        # O_EXCL closes the check-then-write race: two concurrent ``init`` runs
+        # can no longer both "succeed" and leave one backup encrypted under a
+        # key that was then overwritten by the other.
+        try:
+            fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            raise FileExistsError(f"key already exists: {self.key_path}") from None
+        try:
+            os.write(fd, crypto.generate_key())
+        finally:
+            os.close(fd)
         return self.key_path
 
     def _key(self) -> bytes:
@@ -77,7 +83,8 @@ class Vault:
             size = enc_path.stat().st_size
         return self.ledger.append({
             "type": "backup",
-            "label": label or source.name,
+            # ``Path(".").name`` is empty; fall back to the resolved directory.
+            "label": label or source.name or source.resolve().name,
             "source": str(source.resolve()),
             "backend": self.backend.name,
             "ref": ref,
