@@ -13,7 +13,7 @@ authors = [{ name = "Infinitum Corporation" }]
 dependencies = ["cryptography>=42", "requests>=2.31"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "opentimestamps>=0.4"]
 
 [project.scripts]
 cvault = "cumulus_vault.cli:main"
