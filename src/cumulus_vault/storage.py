@@ -1,12 +1,16 @@
 """Storage backends: a local directory (testing/offline) and Filecoin via Lighthouse."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import shutil
+import tempfile
 from pathlib import Path
 
 import requests
+
+_HASH_CHUNK = 1 << 20
 
 
 class Backend:
@@ -29,9 +33,28 @@ class LocalBackend(Backend):
         self.root.mkdir(parents=True, exist_ok=True)
 
     def put(self, path: Path) -> str:
-        h = hashlib.sha256(Path(path).read_bytes()).hexdigest()
-        shutil.copyfile(path, self.root / h)
-        return h
+        # Hash without slurping the whole (possibly huge) backup into RAM.
+        h = hashlib.sha256()
+        with open(path, "rb") as src:
+            for chunk in iter(lambda: src.read(_HASH_CHUNK), b""):
+                h.update(chunk)
+        ref = h.hexdigest()
+        # Write to a temp file and rename into place. ``shutil.copyfile`` used to
+        # truncate the final path in place, so a ``get`` racing another ``put``
+        # of identical content could read a half-written blob and fail to
+        # decrypt. ``os.replace`` makes the published file always complete.
+        fd, tmp = tempfile.mkstemp(dir=self.root, prefix=".put-")
+        try:
+            with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+                shutil.copyfileobj(src, out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, self.root / ref)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+            raise
+        return ref
 
     def get(self, ref: str, dest: Path) -> None:
         shutil.copyfile(self.root / ref, dest)
