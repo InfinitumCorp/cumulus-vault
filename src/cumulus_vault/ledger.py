@@ -27,7 +27,33 @@ class Ledger:
     def entries(self) -> list[dict]:
         if not self.path.exists():
             return []
-        return [json.loads(line) for line in self.path.read_text().splitlines() if line.strip()]
+        text = self.path.read_text()
+        lines = text.split("\n")
+        # A final fragment without its newline is a torn write (crash, disk
+        # full). Ignore it instead of failing every reader forever.
+        if lines and lines[-1] != "":
+            lines.pop()
+        return [json.loads(line) for line in lines if line.strip()]
+
+    def _truncate_torn_tail(self) -> None:
+        """Drop a partial trailing line left by an interrupted append.
+
+        Must be called under the lock, before the new record is appended;
+        otherwise the next record would be concatenated onto the fragment.
+        """
+        try:
+            size = self.path.stat().st_size
+        except FileNotFoundError:
+            return
+        if not size:
+            return
+        with open(self.path, "rb") as f:
+            f.seek(size - 1)
+            if f.read(1) == b"\n":
+                return
+        data = self.path.read_bytes()
+        with open(self.path, "r+b") as f:
+            f.truncate(data.rfind(b"\n") + 1)
 
     @contextlib.contextmanager
     def _lock(self):
@@ -47,6 +73,7 @@ class Ledger:
 
     def append(self, record: dict) -> dict:
         with self._lock():
+            self._truncate_torn_tail()
             entries = self.entries()
             entry = dict(record)
             entry["seq"] = len(entries)
@@ -57,9 +84,19 @@ class Ledger:
             data = (json.dumps(entry, sort_keys=True) + "\n").encode()
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
             try:
-                view = memoryview(data)
-                while view:
-                    view = view[os.write(fd, view):]
+                size = os.fstat(fd).st_size
+                try:
+                    view = memoryview(data)
+                    while view:
+                        view = view[os.write(fd, view):]
+                    os.fsync(fd)
+                except BaseException:
+                    # A torn line (disk full, signal) would make every later
+                    # ``entries()`` call fail to parse the whole ledger. Drop
+                    # the bytes this call added so the chain stays readable.
+                    with contextlib.suppress(OSError):
+                        os.ftruncate(fd, size)
+                    raise
             finally:
                 os.close(fd)
         return entry
