@@ -1,9 +1,26 @@
-"""Chunked authenticated encryption (ChaCha20-Poly1305).
+"""Chunked authenticated encryption for Cumulus Vault archives (inf512-v1).
 
-Format: MAGIC(8) | salt(16) | base_nonce(8) | chunks...
-Each chunk: length(4, big-endian) | ciphertext(len). The 12-byte nonce for chunk i is
-base_nonce || i (4 bytes). The final chunk is authenticated with associated data b"final",
-so truncating the stream is detected.
+New containers (v3) encrypt every chunk with an inf512-v1 envelope, carrying
+512-bit key material throughout: a 64-byte master key, per-envelope HKDF-SHA-512
+subkeys, AES-256-XTS+HMAC-SHA-512 for full chunks and AES-256-GCM for short
+(< 16 bytes) final chunks. See third_party/inf512-v1/SECURITY-ENCRYPTION.md and
+src/cumulus_vault/inf512.py.
+
+Format CVAULT03:
+    MAGIC(8) | chunk_count(4, big-endian) | reserved(4)
+    then chunk_count frames, each: length(4, big-endian) | inf512 envelope
+Chunk i of n seals plaintext buf with info
+    inf512-v1|cumulus-vault|archive-chunk|i/n
+and tweak tweak_from_sector(i), so envelopes cannot be reordered, swapped or
+replayed across positions. Full chunks (1 MiB) use XTS+HMAC; only the last
+chunk can be shorter than 16 bytes and is sealed with GCM instead.
+
+Legacy containers (CVAULT01, ChaCha20-Poly1305, 32-byte keys) remain fully
+readable below; they are written by cvault <= 0.2.0.
+
+A truncation drops whole trailing frames, which breaks the expected
+chunk_count framing; tampering breaks the per-envelope MAC/tag, and restoring
+is additionally checked against the ledger's plaintext_sha256.
 """
 from __future__ import annotations
 
@@ -15,78 +32,168 @@ from typing import BinaryIO
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-MAGIC = b"CVAULT01"
+from .inf512 import (
+    Inf5Error,
+    assert_xts_halves_differ,
+    hkdf_sha512,
+    info_string,
+    open_gcm,
+    open_xts,
+    random_master,
+    seal_gcm,
+    seal_xts,
+    tweak_from_sector,
+)
+
+MAGIC_V1 = b"CVAULT01"
+MAGIC_V3 = b"CVAULT03"
 CHUNK = 1 << 20  # 1 MiB plaintext per chunk
+PRODUCT = "cumulus-vault"
+PURPOSE_CHUNK = "archive-chunk"
+
+MASTER_LEN = 64
+
+_KEY_UPGRADE_INFO = info_string(PRODUCT, "key-upgrade", "scrypt-to-inf512")
 
 
 class DecryptionError(Exception):
     pass
 
 
+def _err(msg: str, e: Exception | None = None) -> DecryptionError:
+    if e is None:
+        return DecryptionError(msg)
+    raise DecryptionError(msg) from e
+
+
 def generate_key() -> bytes:
-    return ChaCha20Poly1305.generate_key()
+    """Fresh 64-byte master key (inf512-v1). Store offline; never commit it."""
+    return random_master()
 
 
 def derive_key(passphrase: str, salt: bytes) -> bytes:
+    """Legacy helper for CVAULT01 archives: scrypt to a 32-byte ChaCha20 key."""
     return Scrypt(salt=salt, length=32, n=2**15, r=8, p=1).derive(passphrase.encode())
 
 
+def _normalize_master(key: bytes) -> bytes:
+    """Accept a legacy 32-byte key file or a 64-byte inf512 master.
+
+    A 32-byte key (vaults created before inf512) is expanded deterministically
+    with HKDF-SHA-512 so that existing vaults gain 512-bit key material for new
+    backups without regenerating their key file. Old CVAULT01 archives still
+    use the original 32 bytes directly (see _decrypt_stream_v1).
+    """
+    if len(key) == 64:
+        assert_xts_halves_differ(key)  # probability ~0; guards degenerate keys
+        return key
+    if len(key) == 32:
+        return hkdf_sha512(key, b"", _KEY_UPGRADE_INFO, 64)
+    raise ValueError("vault key must be 32 (legacy) or 64 (inf512-v1) bytes")
+
+
+def _chunk_info(i: int, n: int) -> str:
+    return info_string(PRODUCT, PURPOSE_CHUNK, f"{i}/{n}")
+
+
+def _count_and_size(src: BinaryIO) -> tuple[int, int]:
+    pos = src.tell()
+    size = src.seek(0, os.SEEK_END)
+    src.seek(pos)
+    return max(1, -(-size // CHUNK)), size
+
+
+# --- v3 writer ---------------------------------------------------------------
+def _seal_chunk(master: bytes, i: int, n: int, pt: bytes) -> bytes:
+    info = _chunk_info(i, n)
+    if len(pt) >= 16:
+        return seal_xts(master, info, pt, tweak_from_sector(i))
+    return seal_gcm(master, info, pt)  # final chunk may be < 16 bytes (or empty)
+
+
+def _encrypt_stream_v3(key: bytes, src: BinaryIO, dst: BinaryIO) -> str:
+    master = _normalize_master(key)
+    n, _size = _count_and_size(src)
+    dst.write(MAGIC_V3 + struct.pack(">II", n, 0))
+    h = hashlib.sha256()
+    for i in range(n):
+        pt = src.read(CHUNK)
+        env = _seal_chunk(master, i, n, pt)
+        dst.write(struct.pack(">I", len(env)) + env)
+        h.update(pt)
+    return h.hexdigest()
+
+
+# --- v3 reader ---------------------------------------------------------------
+def _open_chunk(master: bytes, i: int, n: int, env: bytes) -> bytes:
+    info = _chunk_info(i, n)
+    try:
+        # algorithm byte lives at env[5]: 1 = GCM (short tail), 2 = XTS+HMAC
+        opener = open_gcm if env[5] == 1 else open_xts
+        return opener(master, info, env)
+    except Inf5Error as e:
+        raise _err(f"chunk {i}: authentication failed: wrong key or tampered data", e) from e
+
+
+def _decrypt_stream_v3(key: bytes, src: BinaryIO, dst: BinaryIO, head: bytes) -> str:
+    master = _normalize_master(key)
+    rest = head[8:]
+    if len(rest) != 8:
+        raise _err("bad archive header")
+    n, _reserved = struct.unpack(">II", rest)
+    if n < 1:
+        raise _err("bad chunk count")
+    h = hashlib.sha256()
+    for i in range(n):
+        hdr = src.read(4)
+        if len(hdr) < 4:
+            raise _err("archive truncated")
+        (env_len,) = struct.unpack(">I", hdr)
+        env = src.read(env_len)
+        if len(env) != env_len:
+            raise _err("archive truncated")
+        pt = _open_chunk(master, i, n, env)
+        h.update(pt)
+        dst.write(pt)
+    if src.read(1):
+        raise _err("trailing data after final chunk")
+    return h.hexdigest()
+
+
+# --- legacy v1 (ChaCha20-Poly1305, cvault <= 0.2.0) ----------------------------
 def _nonce(base: bytes, i: int) -> bytes:
     return base + struct.pack(">I", i)
 
 
-def encrypt_stream(key: bytes, src: BinaryIO, dst: BinaryIO, salt: bytes | None = None) -> str:
-    """Encrypt src into dst. Returns sha256 hex digest of the plaintext."""
+def _decrypt_stream_v1(key: bytes, src: BinaryIO, dst: BinaryIO, head: bytes) -> str:
+    if len(key) != 32:
+        raise _err("legacy CVAULT01 archives require the original 32-byte key")
     aead = ChaCha20Poly1305(key)
-    salt = salt or os.urandom(16)
-    base = os.urandom(8)
-    dst.write(MAGIC + salt + base)
-    h = hashlib.sha256()
-    i = 0
-    buf = src.read(CHUNK)
-    while True:
-        nxt = src.read(CHUNK)
-        final = not nxt
-        h.update(buf)
-        ct = aead.encrypt(_nonce(base, i), buf, b"final" if final else b"")
-        dst.write(struct.pack(">I", len(ct)) + ct)
-        i += 1
-        if final:
-            break
-        buf = nxt
-    return h.hexdigest()
-
-
-def read_salt(src: BinaryIO) -> bytes:
-    head = src.read(len(MAGIC) + 16)
-    if head[: len(MAGIC)] != MAGIC:
-        raise DecryptionError("not a Cumulus Vault archive")
-    src.seek(0)
-    return head[len(MAGIC):]
-
-
-def decrypt_stream(key: bytes, src: BinaryIO, dst: BinaryIO) -> str:
-    """Decrypt src into dst. Returns sha256 hex digest of the plaintext."""
-    aead = ChaCha20Poly1305(key)
-    if src.read(len(MAGIC)) != MAGIC:
-        raise DecryptionError("not a Cumulus Vault archive")
-    src.read(16)
+    # head holds MAGIC(8) + the first 8 salt bytes (dispatch reads 16 up front)
+    if len(head) < 16:
+        raise _err("archive truncated")
+    salt_rest = src.read(8)
+    if len(salt_rest) < 8:
+        raise _err("archive truncated")
+    del head  # head's salt prefix is not needed by the AEAD
     base = src.read(8)
+    if len(base) < 8:
+        raise _err("archive truncated")
     h = hashlib.sha256()
     i = 0
     while True:
         hdr = src.read(4)
         if len(hdr) < 4:
-            raise DecryptionError("archive truncated")
+            raise _err("archive truncated")
         (n,) = struct.unpack(">I", hdr)
         ct = src.read(n)
         if len(ct) != n:
-            raise DecryptionError("archive truncated")
+            raise _err("archive truncated")
         final = src.peek(1)[:1] == b"" if hasattr(src, "peek") else _at_eof(src)
         try:
             pt = aead.decrypt(_nonce(base, i), ct, b"final" if final else b"")
         except Exception as e:  # InvalidTag
-            raise DecryptionError("authentication failed: wrong key or tampered data") from e
+            raise _err("authentication failed: wrong key or tampered data", e) from e
         h.update(pt)
         dst.write(pt)
         i += 1
@@ -99,3 +206,34 @@ def _at_eof(f: BinaryIO) -> bool:
     b = f.read(1)
     f.seek(pos)
     return b == b""
+
+
+# --- dispatch -------------------------------------------------------------------
+def encrypt_stream(key: bytes, src: BinaryIO, dst: BinaryIO) -> str:
+    """Encrypt src into dst as a CVAULT03 (inf512-v1) archive.
+
+    Returns sha256 hex digest of the plaintext.
+    """
+    return _encrypt_stream_v3(key, src, dst)
+
+
+def read_salt(src: BinaryIO) -> bytes:
+    """Head bytes of an archive: container magic (+ v1 salt). Used by diagnostics."""
+    pos = src.tell()
+    head = src.read(len(MAGIC_V1) + 16)
+    src.seek(pos)
+    if head[:8] == MAGIC_V1:
+        return head[8:]
+    if head[:8] == MAGIC_V3:
+        return head[8:]
+    raise _err("not a Cumulus Vault archive")
+
+
+def decrypt_stream(key: bytes, src: BinaryIO, dst: BinaryIO) -> str:
+    """Decrypt src into dst. Returns sha256 hex digest of the plaintext."""
+    head = src.read(16)
+    if head[:8] == MAGIC_V3:
+        return _decrypt_stream_v3(key, src, dst, head)
+    if head[:8] == MAGIC_V1:
+        return _decrypt_stream_v1(key, src, dst, head)
+    raise _err("not a Cumulus Vault archive")
