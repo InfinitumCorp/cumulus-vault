@@ -1,4 +1,4 @@
-"""inf512-v1 Python port — 512-bit key material (NOT "AES-512"; there is no such thing).
+﻿"""inf512-v1 Python port вЂ” 512-bit key material (NOT "AES-512"; there is no such thing).
 
 A thin port of the vendored TypeScript reference in ``third_party/inf512-v1/src``
 over the ``cryptography`` library. Reproduces ``third_party/inf512-v1/vectors/inf512-v1.json``
@@ -12,10 +12,11 @@ alg 2 = AES-256-XTS + HMAC-SHA-512 (files/volumes/local DBs, plaintext >= 16 byt
 "512-bit key material" means: 512-bit master key, AES-256-XTS (two 256-bit halves),
 AES-256-GCM, HKDF-SHA-512, HMAC-SHA-512, SHA-512, Argon2id.
 
-Only the primitives already audited inside ``cryptography`` are used — nothing hand-rolled.
+Only the primitives already audited inside ``cryptography`` are used вЂ” nothing hand-rolled.
 """
 from __future__ import annotations
 
+import hmac as std_hmac
 import os
 
 from cryptography.hazmat.primitives import hashes, hmac
@@ -91,12 +92,12 @@ def hkdf_sha512(ikm: bytes, salt: bytes, info: str, length: int) -> bytes:
 
 
 def random_master() -> bytes:
-    """64 random bytes — one per user/org/device. Store in a keystore/env, never in git."""
+    """64 random bytes вЂ” one per user/org/device. Store in a keystore/env, never in git."""
     return os.urandom(MASTER_LEN)
 
 
 def ct_equal(a: bytes, b: bytes) -> bool:
-    return len(a) == len(b) and hmac.compare_digest(a, b)
+    return len(a) == len(b) and std_hmac.compare_digest(a, b)
 
 
 def _check_master(master: bytes) -> None:
@@ -229,3 +230,4 @@ def migrate_to_gcm(master: bytes, info: str, data: bytes) -> bytes:
         return data
     except Inf5Error:
         return seal_gcm(master, info, data)
+
