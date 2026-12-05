@@ -85,7 +85,13 @@ class LighthouseBackend(Backend):
                 timeout=self.timeout,
             )
         r.raise_for_status()
-        return r.json()["Hash"]
+        try:
+            ref = r.json()["Hash"]
+        except (KeyError, TypeError):
+            raise RuntimeError("Lighthouse upload response had no Hash") from None
+        if not isinstance(ref, str) or not ref:
+            raise RuntimeError("Lighthouse upload returned an empty Hash")
+        return ref
 
     def get(self, ref: str, dest: Path) -> None:
         with requests.get(self.GATEWAY + ref, stream=True, timeout=self.timeout) as r:

@@ -13,7 +13,7 @@ import pytest
 from cumulus_vault import crypto
 from cumulus_vault.cli import main
 from cumulus_vault.ledger import Ledger
-from cumulus_vault.storage import LocalBackend
+from cumulus_vault.storage import LighthouseBackend, LocalBackend
 from cumulus_vault.vault import Vault, _extract
 
 
@@ -379,6 +379,91 @@ def test_ots_proof_parses_with_reference_client():
         "PendingAttestation('https://a.example')",
         "PendingAttestation('https://b.example')",
     }
+
+
+def _fake_lighthouse(monkeypatch, response=None):
+    from cumulus_vault import storage
+
+    calls = {}
+
+    class Response:
+        def __init__(self, body=b"", payload=None):
+            self._body = body
+            self._payload = {"Hash": "CID"} if payload is None else payload
+            self.ok = True
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+        def iter_content(self, size):
+            for i in range(0, len(self._body), size):
+                yield self._body[i:i + size]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    class FakeRequests:
+        def post(self, url, **kw):
+            calls["post"] = url
+            calls["headers"] = kw["headers"]
+            calls["uploaded"] = kw["files"]["file"][1].read()
+            return response or Response()
+
+        def get(self, url, **kw):
+            calls["get"] = url
+            calls["timeout"] = kw["timeout"]
+            return Response(b"ciphertext")
+
+    monkeypatch.setattr(storage, "requests", FakeRequests())
+    return calls
+
+
+def test_lighthouse_roundtrip(tmp_path, monkeypatch):
+    calls = _fake_lighthouse(monkeypatch)
+    backend = LighthouseBackend(api_key="secret", timeout=3)
+    src = tmp_path / "payload.cvault"
+    src.write_bytes(b"ciphertext")
+    assert backend.put(src) == "CID"
+    assert calls["post"] == LighthouseBackend.UPLOAD
+    assert calls["headers"] == {"Authorization": "Bearer secret"}
+    assert calls["uploaded"] == b"ciphertext"
+    backend.get("CID", tmp_path / "out")
+    assert calls["get"] == LighthouseBackend.GATEWAY + "CID"
+    assert calls["timeout"] == 3
+    assert (tmp_path / "out").read_bytes() == b"ciphertext"
+
+
+def test_lighthouse_rejects_response_without_hash(tmp_path, monkeypatch):
+    from cumulus_vault import storage
+
+    class NoHash:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {}
+
+    class FakeRequests:
+        def post(self, url, **kw):
+            return NoHash()
+
+    monkeypatch.setattr(storage, "requests", FakeRequests())
+    src = tmp_path / "p"
+    src.write_bytes(b"x")
+    with pytest.raises(RuntimeError, match="Hash"):
+        LighthouseBackend(api_key="k").put(src)
+
+
+def test_lighthouse_requires_api_key(monkeypatch):
+    monkeypatch.delenv("LIGHTHOUSE_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="LIGHTHOUSE_API_KEY"):
+        LighthouseBackend()
 
 
 def test_local_put_is_atomic_for_concurrent_readers(tmp_path, monkeypatch):
