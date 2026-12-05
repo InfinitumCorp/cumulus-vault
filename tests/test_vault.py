@@ -201,6 +201,15 @@ def test_wrong_key_fails_verify(tmp_path):
     assert v.verify(record=False)["restore_ok"] is False
 
 
+def test_cli_empty_env_falls_back_to_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CVAULT_HOME", "")
+    monkeypatch.setenv("CVAULT_BACKEND", "")
+    assert main(["init"]) == 0
+    assert (tmp_path / ".cumulus-vault" / "vault.key").exists()
+    assert main(["log"]) == 0  # empty backend must fall back to local
+
+
 def test_cli(tmp_path, capsys):
     home = str(tmp_path / "h")
     (tmp_path / "f.txt").write_text("cli")

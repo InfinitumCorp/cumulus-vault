@@ -19,8 +19,10 @@ def _vault(args) -> Vault:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="cvault", description="Encrypted, verifiable backups to Filecoin")
-    p.add_argument("--home", default=os.environ.get("CVAULT_HOME", "~/.cumulus-vault"))
-    p.add_argument("--backend", choices=["local", "lighthouse"], default=os.environ.get("CVAULT_BACKEND", "local"))
+    # ``or`` so an exported-but-empty CVAULT_HOME/CVAULT_BACKEND uses the
+    # default instead of silently building a vault in the cwd / an empty kind.
+    p.add_argument("--home", default=os.environ.get("CVAULT_HOME") or "~/.cumulus-vault")
+    p.add_argument("--backend", choices=["local", "lighthouse"], default=os.environ.get("CVAULT_BACKEND") or "local")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="create a vault and encryption key")
     b = sub.add_parser("backup", help="encrypt and store a file or folder")
