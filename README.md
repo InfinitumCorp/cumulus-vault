@@ -6,7 +6,7 @@ Cumulus Vault is an open-source command-line tool from Infinitum Corporation®. 
 
 ## Features
 
-- **Client-side encryption.** ChaCha20-Poly1305, applied in 1 MiB authenticated chunks. Truncated or altered archives are rejected.
+- **Client-side encryption (inf512-v1).** 512-bit key material: a 64-byte master key, AES-256-XTS + HMAC-SHA-512 per 1 MiB chunk (AES-256-GCM for short final chunks), HKDF-SHA-512 subkeys. Truncated or altered archives are rejected. Legacy ChaCha20-Poly1305 archives remain readable. See [SECURITY-ENCRYPTION.md](SECURITY-ENCRYPTION.md).
 - **Filecoin storage.** The Lighthouse onramp stores data on Filecoin; a local content-addressed backend works offline and for tests.
 - **Tamper-evident ledger.** An append-only, SHA-256 hash-chained log of every backup and verification.
 - **Restore drills.** `cvault verify` re-downloads, decrypts and checks a backup against its recorded digest, then logs the result.
@@ -17,12 +17,19 @@ Cumulus Vault is an open-source command-line tool from Infinitum Corporation®. 
 
 ```bash
 pip install git+https://github.com/InfinitumCorp/cumulus-vault
-cvault init                      # creates ~/.cumulus-vault/vault.key (back this up offline)
+cvault init                      # creates ~/.cumulus-vault/vault.key — 64-byte inf512-v1 master key (back this up offline)
 cvault backup ./documents        # local backend by default
 cvault verify                    # ledger check + test restore
 cvault restore ./restored
 cvault log
 cvault anchor                    # Bitcoin timestamp of the ledger head (OpenTimestamps)
+```
+
+To use an externally managed master key instead:
+
+```bash
+export INF512_MASTER_KEY=<64 bytes as hex or base64>   # never commit this
+cvault master-env              # installs it as this vault's key file
 ```
 
 ### Filecoin backend
@@ -35,7 +42,13 @@ cvault --backend lighthouse verify
 
 ## Archive format
 
-`CVAULT01 | salt(16) | base_nonce(8) | [len(4) | ciphertext]...` - chunk *i* uses nonce `base_nonce || i`. The last chunk is bound with associated data `final`, which makes truncation detectable.
+Current (**CVAULT03**, inf512-v1):
+
+`CVAULT03 | chunk_count(4) | reserved(4) | [len(4) | inf512 envelope]...`
+
+Each 1 MiB chunk *i* of *n* is sealed as its own inf512-v1 envelope: AES-256-XTS+HMAC-SHA-512 with tweak = little-endian *i*, bound to position via the info string `inf512-v1|cumulus-vault|archive-chunk|i/n`. A final chunk shorter than 16 bytes is sealed with AES-256-GCM instead (XTS requires ≥ 16 bytes). Envelope layout is frozen by [`third_party/inf512-v1/vectors/inf512-v1.json`](third_party/inf512-v1/vectors/inf512-v1.json).
+
+Legacy (`CVAULT01`, cvault ≤ 0.2.0): `CVAULT01 | salt(16) | base_nonce(8) | [len(4) | ciphertext]...` - chunk *i* uses nonce `base_nonce || i`, ChaCha20-Poly1305, with the last chunk bound to associated data `final`. Still fully restorable.
 
 ## Roadmap
 

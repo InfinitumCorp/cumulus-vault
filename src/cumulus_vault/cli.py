@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import os
 import sys
 from pathlib import Path
 
+from . import crypto
 from .storage import make_backend
 from .anchor import anchor
 from .vault import Vault
@@ -17,12 +20,32 @@ def _vault(args) -> Vault:
     return Vault(home, make_backend(args.backend, home / "store"))
 
 
+def _master_from_env() -> bytes:
+    """Read INF512_MASTER_KEY (64 bytes as hex or base64). Never logged."""
+    raw = os.environ.get("INF512_MASTER_KEY", "")
+    if not raw:
+        raise RuntimeError("INF512_MASTER_KEY is not set")
+    looks_hex = len(raw) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in raw)
+    try:
+        master = bytes.fromhex(raw) if looks_hex else base64.b64decode(raw, validate=True)
+    except (ValueError, binascii.Error) as e:
+        raise RuntimeError(f"INF512_MASTER_KEY is not valid hex/base64: {e}") from e
+    if len(master) != crypto.MASTER_LEN:
+        raise RuntimeError(f"INF512_MASTER_KEY must decode to {crypto.MASTER_LEN} bytes, got {len(master)}")
+    return master
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="cvault", description="Encrypted, verifiable backups to Filecoin")
     p.add_argument("--home", default=os.environ.get("CVAULT_HOME", "~/.cumulus-vault"))
     p.add_argument("--backend", choices=["local", "lighthouse"], default=os.environ.get("CVAULT_BACKEND", "local"))
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("init", help="create a vault and encryption key")
+    sub.add_parser("init", help="create a vault and encryption key (64-byte inf512-v1 master)")
+    mk = sub.add_parser("master-key", help="print a freshly generated 64-byte inf512-v1 master key (hex)")
+    mk.add_argument("--save-to", type=Path, default=None,
+                    help="also install the key into this vault's key file (fails if one exists)")
+    me = sub.add_parser("master-env", help="install the INF512_MASTER_KEY env value as this vault's key")
+    me.add_argument("--force", action="store_true", help="replace an existing key file")
     b = sub.add_parser("backup", help="encrypt and store a file or folder")
     b.add_argument("path")
     b.add_argument("--label")
@@ -39,6 +62,22 @@ def main(argv: list[str] | None = None) -> int:
         vault = _vault(args)
         if args.cmd == "init":
             print(f"Key created at {vault.init()} - keep an offline copy; without it backups cannot be restored.")
+        elif args.cmd == "master-key":
+            master = crypto.generate_key()
+            if args.save_to is not None:
+                target = Vault(Path(args.save_to).expanduser(),
+                               make_backend("local", Path(args.save_to).expanduser() / "store"))
+                target.import_master_key(master)
+                print(f"Installed into {target.key_path}", file=sys.stderr)
+            print(master.hex())
+        elif args.cmd == "master-env":
+            master = _master_from_env()
+            if vault.key_path.exists() and not args.force:
+                raise FileExistsError(f"key already exists: {vault.key_path} (use --force to replace)")
+            if args.force:
+                vault.key_path.unlink(missing_ok=True)
+            vault.import_master_key(master)
+            print(f"Installed INF512_MASTER_KEY into {vault.key_path}")
         elif args.cmd == "backup":
             e = vault.backup(Path(args.path), args.label)
             print(f"Backup #{e['seq']} stored on {e['backend']}: {e['ref']}")

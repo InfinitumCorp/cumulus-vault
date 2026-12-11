@@ -1,11 +1,11 @@
 """Backup, restore and verification workflows."""
 from __future__ import annotations
 
-import io
 import os
 import tarfile
 import tempfile
 import time
+import warnings
 from pathlib import Path
 
 from . import crypto
@@ -31,8 +31,26 @@ class Vault:
         os.chmod(self.key_path, 0o600)
         return self.key_path
 
+    def import_master_key(self, master: bytes) -> Path:
+        """Install an externally supplied 64-byte inf512 master key."""
+        if len(master) != crypto.MASTER_LEN:
+            raise ValueError(f"master key must be exactly {crypto.MASTER_LEN} bytes")
+        self.home.mkdir(parents=True, exist_ok=True)
+        if self.key_path.exists():
+            raise FileExistsError(f"key already exists: {self.key_path}")
+        self.key_path.write_bytes(master)
+        os.chmod(self.key_path, 0o600)
+        return self.key_path
+
     def _key(self) -> bytes:
-        return self.key_path.read_bytes()
+        key = self.key_path.read_bytes()
+        if len(key) not in (32, 64):
+            warnings.warn(
+                f"vault key at {self.key_path} is {len(key)} bytes; expected 32 (legacy) "
+                "or 64 (inf512-v1). New backups may fail.",
+                stacklevel=2,
+            )
+        return key
 
     # --- backup -----------------------------------------------------------
     def backup(self, source: Path, label: str | None = None) -> dict:
