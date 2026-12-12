@@ -183,3 +183,66 @@ def test_ledger_file_is_private(tmp_path):
     path = tmp_path / "ledger.jsonl"
     Ledger(path).append({"type": "test"})
     assert (path.stat().st_mode & 0o777) == 0o600
+
+
+# --- LocalBackend hardening -------------------------------------------------
+from cumulus_vault.storage import LighthouseBackend, StorageError  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "ref",
+    ["../secret", "/etc/passwd", "a" * 63, "A" * 64, "g" * 64, "a" * 64 + "/x", "", None],
+)
+def test_local_backend_rejects_bad_refs(tmp_path, ref):
+    (tmp_path / "secret").write_bytes(b"do not read")
+    be = LocalBackend(tmp_path / "store")
+    with pytest.raises(StorageError):
+        be.get(ref, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_local_backend_put_get_roundtrip_streams_and_leaves_no_temp(tmp_path):
+    import hashlib
+
+    data = os.urandom((1 << 20) * 2 + 77)  # spans several read chunks
+    src = tmp_path / "blob"
+    src.write_bytes(data)
+    be = LocalBackend(tmp_path / "store")
+    ref = be.put(src)
+    assert ref == hashlib.sha256(data).hexdigest()
+    assert sorted(p.name for p in (tmp_path / "store").iterdir()) == [ref]  # no .put-* leftovers
+    assert be.put(src) == ref  # idempotent
+    be.get(ref, tmp_path / "back")
+    assert (tmp_path / "back").read_bytes() == data
+
+
+def test_local_backend_detects_corrupt_object(tmp_path):
+    src = tmp_path / "blob"
+    src.write_bytes(b"payload")
+    be = LocalBackend(tmp_path / "store")
+    ref = be.put(src)
+    (tmp_path / "store" / ref).write_bytes(b"payloaX")
+    with pytest.raises(StorageError, match="corrupt"):
+        be.get(ref, tmp_path / "out")
+
+
+def test_verify_reports_tampered_ledger_ref_without_escaping_store(tmp_path):
+    src = tmp_path / "docs"
+    src.mkdir()
+    (src / "a.txt").write_text("hello")
+    v = make(tmp_path)
+    v.backup(src)
+    v.backend = LocalBackend(tmp_path / "home" / "store")
+    entry = v._find(None)
+    entry["ref"] = "../ledger.jsonl"
+    v._find = lambda seq=None: entry  # simulate a ledger whose ref was rewritten
+    res = v.verify(record=False)
+    assert res["restore_ok"] is False and "invalid local ref" in res["error"]
+
+
+def test_lighthouse_get_rejects_non_cid(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIGHTHOUSE_API_KEY", "test-not-a-real-key")
+    be = LighthouseBackend()
+    for ref in ["../../api/v0/x", "Qm?x=1", "bafy/../evil", ""]:
+        with pytest.raises(StorageError):
+            be.get(ref, tmp_path / "out")
