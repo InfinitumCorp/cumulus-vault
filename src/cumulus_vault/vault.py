@@ -142,7 +142,7 @@ class Vault:
     def _fetch_plain(self, entry: dict, td: Path) -> tuple[Path, str, bool]:
         """Fetch and decrypt a backup. The flag is True if a retired key was needed."""
         enc = td / "fetched.cvault"
-        self.backend.get(entry["ref"], enc)
+        self.backend.get(entry["ref"], enc, max_bytes=entry.get("encrypted_bytes"))
         self._check_ciphertext(entry, enc)
         plain = td / "payload.tar"
         first_error: Exception | None = None

@@ -258,7 +258,7 @@ class _SwappingBackend(LocalBackend):
         super().__init__(root)
         self.payload = payload
 
-    def get(self, ref, dest):
+    def get(self, ref, dest, max_bytes=None):
         dest.write_bytes(self.payload)
 
 
@@ -389,3 +389,146 @@ def test_cli_restore_and_verify_exit_codes(tmp_path, capsys):
     assert main([*args, "verify"]) == 2
     assert main([*args, "restore", str(tmp_path / "r2")]) == 1
     assert not (tmp_path / "r2").exists()
+
+
+# --- LighthouseBackend with a mocked HTTP layer -----------------------------
+import cumulus_vault.storage as storage_mod  # noqa: E402
+
+_GOOD_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+
+
+class _FakeResponse:
+    def __init__(self, body=None, chunks=(), status=200, json_error=False):
+        self._body, self._chunks, self.status_code, self._json_error = body, chunks, status, json_error
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise storage_mod.requests.HTTPError(f"{self.status_code} error")
+
+    def json(self):
+        if self._json_error:
+            raise ValueError("not json")
+        return self._body
+
+    def iter_content(self, size):
+        yield from self._chunks
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+@pytest.fixture
+def lighthouse(monkeypatch):
+    monkeypatch.setenv("LIGHTHOUSE_API_KEY", "test-not-a-real-key")
+    return LighthouseBackend()
+
+
+def test_lighthouse_put_returns_valid_cid_and_sends_bearer(tmp_path, lighthouse, monkeypatch):
+    seen = {}
+
+    def fake_post(url, headers, files, timeout):
+        seen.update(url=url, auth=headers["Authorization"], name=files["file"][0])
+        return _FakeResponse({"Name": "x", "Hash": _GOOD_CID, "Size": "20"})
+
+    monkeypatch.setattr(storage_mod.requests, "post", fake_post)
+    src = tmp_path / "a.cvault"
+    src.write_bytes(b"0123456789")
+    assert lighthouse.put(src) == _GOOD_CID
+    assert seen == {"url": LighthouseBackend.UPLOAD, "auth": "Bearer test-not-a-real-key", "name": "a.cvault"}
+
+
+@pytest.mark.parametrize(
+    "resp",
+    [
+        _FakeResponse(json_error=True),
+        _FakeResponse(["not", "a", "dict"]),
+        _FakeResponse({"Name": "x"}),
+        _FakeResponse({"Hash": "../../api/v0/evil"}),
+        _FakeResponse({"Hash": 12345}),
+        _FakeResponse({"Hash": _GOOD_CID, "Size": "3"}),  # claims fewer bytes than uploaded
+    ],
+)
+def test_lighthouse_put_rejects_bad_responses(tmp_path, lighthouse, monkeypatch, resp):
+    monkeypatch.setattr(storage_mod.requests, "post", lambda *a, **k: resp)
+    src = tmp_path / "a.cvault"
+    src.write_bytes(b"0123456789")
+    with pytest.raises(StorageError):
+        lighthouse.put(src)
+
+
+def test_lighthouse_put_http_error_propagates(tmp_path, lighthouse, monkeypatch):
+    monkeypatch.setattr(storage_mod.requests, "post", lambda *a, **k: _FakeResponse(status=401))
+    src = tmp_path / "a.cvault"
+    src.write_bytes(b"x")
+    with pytest.raises(storage_mod.requests.HTTPError):
+        lighthouse.put(src)
+
+
+def test_lighthouse_get_streams_to_dest(tmp_path, lighthouse, monkeypatch):
+    urls = []
+
+    def fake_get(url, stream, timeout):
+        urls.append(url)
+        return _FakeResponse(chunks=[b"abc", b"", b"def"])
+
+    monkeypatch.setattr(storage_mod.requests, "get", fake_get)
+    lighthouse.get(_GOOD_CID, tmp_path / "out", max_bytes=6)
+    assert (tmp_path / "out").read_bytes() == b"abcdef"
+    assert urls == [LighthouseBackend.GATEWAY + _GOOD_CID]
+    assert [p.name for p in tmp_path.iterdir()] == ["out"]  # no .get-* temp left
+
+
+def test_lighthouse_get_caps_oversized_download_and_leaves_nothing(tmp_path, lighthouse, monkeypatch):
+    def endless():
+        while True:
+            yield b"x" * 1024
+
+    monkeypatch.setattr(storage_mod.requests, "get", lambda *a, **k: _FakeResponse(chunks=endless()))
+    (tmp_path / "out").write_bytes(b"previous")
+    with pytest.raises(StorageError, match="larger than"):
+        lighthouse.get(_GOOD_CID, tmp_path / "out", max_bytes=10_000)
+    assert (tmp_path / "out").read_bytes() == b"previous"  # untouched
+    assert [p.name for p in tmp_path.iterdir()] == ["out"]
+
+
+def test_lighthouse_get_mid_stream_failure_cleans_up(tmp_path, lighthouse, monkeypatch):
+    def broken():
+        yield b"partial"
+        raise storage_mod.requests.ConnectionError("reset")
+
+    monkeypatch.setattr(storage_mod.requests, "get", lambda *a, **k: _FakeResponse(chunks=broken()))
+    with pytest.raises(storage_mod.requests.ConnectionError):
+        lighthouse.get(_GOOD_CID, tmp_path / "out")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_vault_restore_caps_fetch_at_ledger_size(tmp_path):
+    """A backend serving more bytes than the ledger recorded is cut off before it is decrypted."""
+    src = tmp_path / "docs"
+    src.mkdir()
+    (src / "a.txt").write_text("hello")
+    v = make(tmp_path)
+    v.backup(src)
+    caps = []
+
+    class _Spy(LocalBackend):
+        def get(self, ref, dest, max_bytes=None):
+            caps.append(max_bytes)
+            return super().get(ref, dest, max_bytes)
+
+    v.backend = _Spy(tmp_path / "home" / "store")
+    v.restore(tmp_path / "out")
+    assert caps == [v._find(None)["encrypted_bytes"]]
+
+
+def test_local_backend_get_enforces_cap(tmp_path):
+    src = tmp_path / "blob"
+    src.write_bytes(b"payload")
+    be = LocalBackend(tmp_path / "store")
+    ref = be.put(src)
+    with pytest.raises(StorageError, match="larger than"):
+        be.get(ref, tmp_path / "out", max_bytes=3)
+    assert not (tmp_path / "out").exists()

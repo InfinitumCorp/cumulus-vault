@@ -66,6 +66,10 @@ upstream commit `6d7b7751354059ee594cf3635e9cdf07780da371`); the Python port liv
 - Backups since 0.3.x also record `encrypted_sha256` (and `encrypted_bytes`); restore and
   verify reject fetched ciphertext that differs from what was uploaded *before* decrypting,
   for every backend (including IPFS gateways). Older entries are only size-checked.
+- Fetches are capped at the ledger's `encrypted_bytes` and written atomically (temp file +
+  rename), so a hostile gateway cannot fill the disk or leave a partial file. Lighthouse
+  upload responses must carry a well-formed CID (and a plausible `Size`) before anything is
+  written to the ledger.
 - Random GCM nonces are safe up to ~2³² messages per subkey; fresh salts per envelope keep
   each chunk on its own subkey.
 - Not FIPS validated.
