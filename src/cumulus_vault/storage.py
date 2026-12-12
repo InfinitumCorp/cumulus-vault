@@ -25,11 +25,11 @@ class LocalBackend(Backend):
     name = "local"
 
     def __init__(self, root: Path):
-        self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.root = Path(root)  # created on first put, so `init` can make the vault dir private
 
     def put(self, path: Path) -> str:
         h = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        self.root.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, self.root / h)
         return h
 
