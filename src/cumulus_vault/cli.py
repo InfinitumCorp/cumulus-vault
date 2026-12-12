@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     mk.add_argument("--save-to", type=Path, default=None,
                     help="also install the key into this vault's key file (fails if one exists)")
     me = sub.add_parser("master-env", help="install the INF512_MASTER_KEY env value as this vault's key")
-    me.add_argument("--force", action="store_true", help="replace an existing key file")
+    me.add_argument("--force", action="store_true", help="rotate: replace the key, keeping the old one for old backups")
     b = sub.add_parser("backup", help="encrypt and store a file or folder")
     b.add_argument("path")
     b.add_argument("--label")
@@ -74,10 +74,12 @@ def main(argv: list[str] | None = None) -> int:
             master = _master_from_env()
             if vault.key_path.exists() and not args.force:
                 raise FileExistsError(f"key already exists: {vault.key_path} (use --force to replace)")
-            if args.force:
-                vault.key_path.unlink(missing_ok=True)
-            vault.import_master_key(master)
+            archived = vault.rotate_master_key(master) if args.force else None
+            if not args.force:
+                vault.import_master_key(master)
             print(f"Installed INF512_MASTER_KEY into {vault.key_path}")
+            if archived:
+                print(f"Previous key kept at {archived} - keep it; older backups need it.")
         elif args.cmd == "backup":
             e = vault.backup(Path(args.path), args.label)
             print(f"Backup #{e['seq']} stored on {e['backend']}: {e['ref']}")

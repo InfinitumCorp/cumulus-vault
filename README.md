@@ -32,6 +32,8 @@ export INF512_MASTER_KEY=<64 bytes as hex or base64>   # never commit this
 cvault master-env              # installs it as this vault's key file
 ```
 
+`cvault master-env --force` rotates the key. The previous key is moved to `retired-keys/` inside the vault directory (never deleted), and `restore` and `verify` fall back to it for older backups. `verify` reports `used_retired_key` when that happens, so back up retired keys offline along with the current one.
+
 ### Filecoin backend
 
 ```bash

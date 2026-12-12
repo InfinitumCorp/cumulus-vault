@@ -20,27 +20,62 @@ class Vault:
         self.home = Path(home)
         self.backend = backend
         self.key_path = self.home / "vault.key"
+        self.retired_dir = self.home / "retired-keys"
         self.ledger = Ledger(self.home / "ledger.jsonl")
 
     # --- keys -------------------------------------------------------------
     def init(self) -> Path:
-        self.home.mkdir(parents=True, exist_ok=True)
-        if self.key_path.exists():
-            raise FileExistsError(f"key already exists: {self.key_path}")
-        self.key_path.write_bytes(crypto.generate_key())
-        os.chmod(self.key_path, 0o600)
-        return self.key_path
+        return self._install_key(crypto.generate_key())
 
     def import_master_key(self, master: bytes) -> Path:
         """Install an externally supplied 64-byte inf512 master key."""
+        self._check_master(master)
+        return self._install_key(master)
+
+    def rotate_master_key(self, master: bytes) -> Path | None:
+        """Make `master` the vault key, keeping the previous key so old backups stay restorable.
+
+        Returns where the previous key was archived, or None if there was nothing to archive.
+        """
+        self._check_master(master)
+        if not self.key_path.exists():
+            self._install_key(master)
+            return None
+        old = self.key_path.read_bytes()
+        if old == master:
+            return None
+        self.retired_dir.mkdir(mode=0o700, exist_ok=True)
+        archived = self.retired_dir / f"vault-{time.time_ns()}.key"
+        self._write_private(archived, old)
+        staged = self.home / f"vault.key.{os.getpid()}.new"
+        self._write_private(staged, master)
+        os.replace(staged, self.key_path)  # atomic: the vault is never left without a key
+        return archived
+
+    @staticmethod
+    def _check_master(master: bytes) -> None:
         if len(master) != crypto.MASTER_LEN:
             raise ValueError(f"master key must be exactly {crypto.MASTER_LEN} bytes")
-        self.home.mkdir(parents=True, exist_ok=True)
-        if self.key_path.exists():
-            raise FileExistsError(f"key already exists: {self.key_path}")
-        self.key_path.write_bytes(master)
-        os.chmod(self.key_path, 0o600)
+
+    def _install_key(self, key: bytes) -> Path:
+        self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            self._write_private(self.key_path, key)
+        except FileExistsError:
+            raise FileExistsError(f"key already exists: {self.key_path}") from None
         return self.key_path
+
+    @staticmethod
+    def _write_private(path: Path, data: bytes) -> None:
+        """Create a new owner-only file. It is never readable by others, even briefly."""
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _retired_keys(self) -> list[bytes]:
+        return [p.read_bytes() for p in sorted(self.retired_dir.glob("*.key"), reverse=True)]
 
     def _key(self) -> bytes:
         key = self.key_path.read_bytes()
@@ -87,18 +122,24 @@ class Vault:
                 return e
         raise LookupError(f"no backup with seq {seq}")
 
-    def _fetch_plain(self, entry: dict, td: Path) -> tuple[Path, str]:
+    def _fetch_plain(self, entry: dict, td: Path) -> tuple[Path, str, bool]:
+        """Fetch and decrypt a backup. The flag is True if a retired key was needed."""
         enc = td / "fetched.cvault"
         self.backend.get(entry["ref"], enc)
         plain = td / "payload.tar"
-        with open(enc, "rb") as src, open(plain, "wb") as dst:
-            sha = crypto.decrypt_stream(self._key(), src, dst)
-        return plain, sha
+        first_error: Exception | None = None
+        for i, key in enumerate([self._key(), *self._retired_keys()]):
+            try:
+                with open(enc, "rb") as src, open(plain, "wb") as dst:  # "wb" discards failed attempts
+                    return plain, crypto.decrypt_stream(key, src, dst), i > 0
+            except (crypto.DecryptionError, ValueError) as e:
+                first_error = first_error or e
+        raise first_error
 
     def restore(self, dest: Path, seq: int | None = None) -> dict:
         entry = self._find(seq)
         with tempfile.TemporaryDirectory() as td:
-            plain, sha = self._fetch_plain(entry, Path(td))
+            plain, sha, _ = self._fetch_plain(entry, Path(td))
             if sha != entry["plaintext_sha256"]:
                 raise crypto.DecryptionError("restored data does not match the recorded digest")
             Path(dest).mkdir(parents=True, exist_ok=True)
@@ -113,7 +154,9 @@ class Vault:
         try:
             entry = self._find(seq)
             with tempfile.TemporaryDirectory() as td:
-                _, sha = self._fetch_plain(entry, Path(td))
+                _, sha, retired = self._fetch_plain(entry, Path(td))
+            if retired:
+                result["used_retired_key"] = True
             result.update(restore_ok=sha == entry["plaintext_sha256"], backup_seq=entry["seq"])
         except Exception as e:  # noqa: BLE001 - report any failure as a failed check
             result.update(restore_ok=False, error=str(e))
