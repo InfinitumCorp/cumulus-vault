@@ -1,6 +1,7 @@
 """Backup, restore and verification workflows."""
 from __future__ import annotations
 
+import hashlib
 import os
 import tarfile
 import tempfile
@@ -10,7 +11,15 @@ from pathlib import Path
 
 from . import crypto
 from .ledger import Ledger
-from .storage import Backend
+from .storage import Backend, StorageError
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
 class Vault:
@@ -97,6 +106,7 @@ class Vault:
             enc_path = Path(td) / "payload.cvault"
             with open(tar_path, "rb") as src, open(enc_path, "wb") as dst:
                 plain_sha = crypto.encrypt_stream(self._key(), src, dst)
+            enc_sha = _sha256_file(enc_path)
             ref = self.backend.put(enc_path)
             size = enc_path.stat().st_size
         return self.ledger.append({
@@ -107,6 +117,7 @@ class Vault:
             "ref": ref,
             "plaintext_sha256": plain_sha,
             "encrypted_bytes": size,
+            "encrypted_sha256": enc_sha,
             "created_at": int(time.time()),
         })
 
@@ -126,6 +137,7 @@ class Vault:
         """Fetch and decrypt a backup. The flag is True if a retired key was needed."""
         enc = td / "fetched.cvault"
         self.backend.get(entry["ref"], enc)
+        self._check_ciphertext(entry, enc)
         plain = td / "payload.tar"
         first_error: Exception | None = None
         for i, key in enumerate([self._key(), *self._retired_keys()]):
@@ -135,6 +147,21 @@ class Vault:
             except (crypto.DecryptionError, ValueError) as e:
                 first_error = first_error or e
         raise first_error
+
+    @staticmethod
+    def _check_ciphertext(entry: dict, enc: Path) -> None:
+        """Reject fetched ciphertext that differs from what was uploaded, whatever the backend.
+
+        Entries written before ``encrypted_sha256`` existed are only size-checked.
+        """
+        size = entry.get("encrypted_bytes")
+        if size is not None and enc.stat().st_size != size:
+            raise StorageError(
+                f"backup {entry.get('seq')}: fetched {enc.stat().st_size} bytes, ledger recorded {size}"
+            )
+        expected = entry.get("encrypted_sha256")
+        if expected is not None and _sha256_file(enc) != expected:
+            raise StorageError(f"backup {entry.get('seq')}: fetched ciphertext does not match the ledger digest")
 
     def restore(self, dest: Path, seq: int | None = None) -> dict:
         entry = self._find(seq)

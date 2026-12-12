@@ -63,6 +63,9 @@ upstream commit `6d7b7751354059ee594cf3635e9cdf07780da371`); the Python port liv
 - Rollback/reordering of *whole chunks* inside an archive is prevented by position-bound
   info/tweak and the container's chunk_count framing, but truncation detection ultimately
   also relies on the ledger's recorded `plaintext_sha256`; verify does check this.
+- Backups since 0.3.x also record `encrypted_sha256` (and `encrypted_bytes`); restore and
+  verify reject fetched ciphertext that differs from what was uploaded *before* decrypting,
+  for every backend (including IPFS gateways). Older entries are only size-checked.
 - Random GCM nonces are safe up to ~2³² messages per subkey; fresh salts per envelope keep
   each chunk on its own subkey.
 - Not FIPS validated.
