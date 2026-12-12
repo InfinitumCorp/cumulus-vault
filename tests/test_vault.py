@@ -246,3 +246,68 @@ def test_lighthouse_get_rejects_non_cid(tmp_path, monkeypatch):
     for ref in ["../../api/v0/x", "Qm?x=1", "bafy/../evil", ""]:
         with pytest.raises(StorageError):
             be.get(ref, tmp_path / "out")
+
+
+class _SwappingBackend(LocalBackend):
+    """Simulates a remote store/gateway that returns different bytes than were uploaded."""
+
+    name = "swap"
+
+    def __init__(self, root, payload):
+        super().__init__(root)
+        self.payload = payload
+
+    def get(self, ref, dest):
+        dest.write_bytes(self.payload)
+
+
+def test_backup_records_ciphertext_digest(tmp_path):
+    v = make(tmp_path)
+    src = tmp_path / "data"
+    src.mkdir()
+    (src / "f.txt").write_text("hello")
+    entry = v.backup(src)
+    obj = tmp_path / "home" / "store" / entry["ref"]
+    import hashlib
+    assert entry["encrypted_sha256"] == hashlib.sha256(obj.read_bytes()).hexdigest()
+    out = tmp_path / "out"
+    v.restore(out)
+    assert (out / "data" / "f.txt").read_text() == "hello"
+
+
+@pytest.mark.parametrize("mutate", ["flip", "truncate"])
+def test_restore_rejects_ciphertext_not_matching_ledger(tmp_path, mutate):
+    from cumulus_vault.storage import StorageError
+
+    v = make(tmp_path)
+    src = tmp_path / "data"
+    src.mkdir()
+    (src / "f.txt").write_text("hello")
+    entry = v.backup(src)
+    raw = bytearray((tmp_path / "home" / "store" / entry["ref"]).read_bytes())
+    if mutate == "flip":
+        raw[-1] ^= 1
+    else:
+        raw = raw[:-5]
+    v.backend = _SwappingBackend(tmp_path / "home" / "store", bytes(raw))
+    out = tmp_path / "out"
+    with pytest.raises(StorageError):
+        v.restore(out)
+    assert not out.exists()
+    result = v.verify(record=False)
+    assert result["restore_ok"] is False and "ledger" in result["error"]
+
+
+def test_legacy_entry_without_ciphertext_digest_still_restores(tmp_path):
+    v = make(tmp_path)
+    src = tmp_path / "data"
+    src.mkdir()
+    (src / "f.txt").write_text("old")
+    entry = v.backup(src)
+    legacy = {k: entry[k] for k in entry if k not in ("encrypted_sha256", "seq", "prev_hash", "entry_hash")}
+    v.ledger.path.unlink()
+    v.ledger.append(legacy)
+    out = tmp_path / "out"
+    v.restore(out)
+    assert (out / "data" / "f.txt").read_text() == "old"
+    assert v.verify(record=False)["restore_ok"] is True
