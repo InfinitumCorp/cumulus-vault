@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import tarfile
 import tempfile
 import time
@@ -20,6 +21,11 @@ def _sha256_file(path: Path) -> str:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def _remove_tree(path: Path) -> None:
+    """Remove a staging directory this module created (never user data)."""
+    shutil.rmtree(path, ignore_errors=True)
 
 
 class Vault:
@@ -163,16 +169,48 @@ class Vault:
         if expected is not None and _sha256_file(enc) != expected:
             raise StorageError(f"backup {entry.get('seq')}: fetched ciphertext does not match the ledger digest")
 
-    def restore(self, dest: Path, seq: int | None = None) -> dict:
+    def restore(self, dest: Path, seq: int | None = None, overwrite: bool = False) -> dict:
+        """Restore a backup into ``dest``.
+
+        The archive is extracted into a staging directory next to ``dest`` (same filesystem)
+        and only moved into place once extraction fully succeeded, so a failed or interrupted
+        restore never leaves a partial tree in ``dest``. Existing paths in ``dest`` are not
+        touched unless ``overwrite`` is set; replaced paths are then kept under
+        ``dest/.cvault-replaced-<ns>/`` rather than deleted.
+        """
         entry = self._find(seq)
+        dest = Path(dest)
         with tempfile.TemporaryDirectory() as td:
             plain, sha, _ = self._fetch_plain(entry, Path(td))
             if sha != entry["plaintext_sha256"]:
                 raise crypto.DecryptionError("restored data does not match the recorded digest")
-            Path(dest).mkdir(parents=True, exist_ok=True)
-            with tarfile.open(plain) as tar:
-                tar.extractall(dest, filter="data")  # blocks path traversal and special files
+            dest.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=".cvault-restore-", dir=dest))
+            try:
+                with tarfile.open(plain) as tar:
+                    tar.extractall(staging, filter="data")  # blocks path traversal and special files
+                self._move_into_place(staging, dest, overwrite)
+            finally:
+                if staging.exists():
+                    _remove_tree(staging)
         return entry
+
+    @staticmethod
+    def _move_into_place(staging: Path, dest: Path, overwrite: bool) -> None:
+        names = sorted(p.name for p in staging.iterdir())
+        clashes = [n for n in names if os.path.lexists(dest / n)]
+        if clashes and not overwrite:
+            raise FileExistsError(
+                f"restore would overwrite existing paths in {dest}: {', '.join(clashes)} "
+                "(choose an empty destination or pass overwrite/--force)"
+            )
+        if clashes:
+            keep = dest / f".cvault-replaced-{time.time_ns()}"
+            keep.mkdir(mode=0o700)
+            for n in clashes:
+                os.replace(dest / n, keep / n)
+        for n in names:
+            os.replace(staging / n, dest / n)
 
     # --- verification -----------------------------------------------------
     def verify(self, seq: int | None = None, record: bool = True) -> dict:

@@ -1,6 +1,7 @@
 import io
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -311,3 +312,80 @@ def test_legacy_entry_without_ciphertext_digest_still_restores(tmp_path):
     v.restore(out)
     assert (out / "data" / "f.txt").read_text() == "old"
     assert v.verify(record=False)["restore_ok"] is True
+
+
+def _one_backup(tmp_path, text="new"):
+    v = make(tmp_path)
+    src = tmp_path / "data"
+    src.mkdir()
+    (src / "f.txt").write_text(text)
+    v.backup(src)
+    return v
+
+
+def test_failed_extract_leaves_no_partial_tree(tmp_path, monkeypatch):
+    import tarfile
+
+    v = _one_backup(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "keep.txt").write_text("user data")
+
+    def broken_extract(self, path, *a, **kw):
+        (Path(path) / "data").mkdir()
+        (Path(path) / "data" / "half.txt").write_text("partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(tarfile.TarFile, "extractall", broken_extract)
+    with pytest.raises(OSError, match="disk full"):
+        v.restore(out)
+    assert sorted(p.name for p in out.iterdir()) == ["keep.txt"]
+    assert (out / "keep.txt").read_text() == "user data"
+
+
+def test_restore_refuses_to_clobber_existing_paths(tmp_path):
+    v = _one_backup(tmp_path)
+    out = tmp_path / "out"
+    (out / "data").mkdir(parents=True)
+    (out / "data" / "f.txt").write_text("local edits")
+    with pytest.raises(FileExistsError, match="data"):
+        v.restore(out)
+    assert (out / "data" / "f.txt").read_text() == "local edits"
+    assert sorted(p.name for p in out.iterdir()) == ["data"]
+
+
+def test_restore_overwrite_keeps_replaced_copy(tmp_path):
+    v = _one_backup(tmp_path, text="from backup")
+    out = tmp_path / "out"
+    (out / "data").mkdir(parents=True)
+    (out / "data" / "f.txt").write_text("local edits")
+    v.restore(out, overwrite=True)
+    assert (out / "data" / "f.txt").read_text() == "from backup"
+    kept = list(out.glob(".cvault-replaced-*/data/f.txt"))
+    assert [p.read_text() for p in kept] == ["local edits"]
+    assert not list(out.glob(".cvault-restore-*"))
+
+
+def test_cli_restore_and_verify_exit_codes(tmp_path, capsys):
+    home = tmp_path / "h"
+    args = ["--home", str(home)]
+    (tmp_path / "f.txt").write_text("v1")
+    assert main([*args, "init"]) == 0
+    # nothing backed up yet
+    assert main([*args, "restore", str(tmp_path / "r")]) == 1
+    assert "no backups recorded" in capsys.readouterr().err
+    assert main([*args, "backup", str(tmp_path / "f.txt")]) == 0
+    assert main([*args, "restore", str(tmp_path / "r"), "--seq", "99"]) == 1
+    assert "no backup with seq 99" in capsys.readouterr().err
+    assert main([*args, "restore", str(tmp_path / "r")]) == 0
+    # second restore into the same place refuses, --force replaces
+    assert main([*args, "restore", str(tmp_path / "r")]) == 1
+    assert "would overwrite" in capsys.readouterr().err
+    assert main([*args, "restore", str(tmp_path / "r"), "--force"]) == 0
+    # corrupted store object: verify exits 2, restore exits 1
+    store = home / "store"
+    obj = next(p for p in store.iterdir() if p.is_file())
+    obj.write_bytes(obj.read_bytes()[:-1] + bytes([obj.read_bytes()[-1] ^ 1]))
+    assert main([*args, "verify"]) == 2
+    assert main([*args, "restore", str(tmp_path / "r2")]) == 1
+    assert not (tmp_path / "r2").exists()

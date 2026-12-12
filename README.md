@@ -11,7 +11,7 @@ Cumulus Vault is an open-source command-line tool from Infinitum Corporation®. 
 - **Tamper-evident ledger.** An append-only, SHA-256 hash-chained log of every backup and verification.
 - **Restore drills.** `cvault verify` re-downloads, decrypts and checks a backup against its recorded digest, then logs the result.
 - **Bitcoin anchoring.** `cvault anchor` timestamps the ledger head with OpenTimestamps, so anyone can check with the standard `ots` client that the backup history was not rewritten later.
-- **Safe restore.** Extraction blocks path traversal and special files.
+- **Safe restore.** Extraction blocks path traversal and special files, runs in a staging folder and only moves files into place once it fully succeeds. Restore refuses to overwrite existing paths; `--force` replaces them and keeps the old copies in `.cvault-replaced-*/`.
 
 ## Quick start
 
@@ -21,6 +21,7 @@ cvault init                      # creates ~/.cumulus-vault/vault.key — 64-byt
 cvault backup ./documents        # local backend by default
 cvault verify                    # ledger check + test restore
 cvault restore ./restored
+cvault restore ./restored --force   # replace existing paths, keeping the old copies
 cvault log
 cvault anchor                    # Bitcoin timestamp of the ledger head (OpenTimestamps)
 ```
