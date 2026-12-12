@@ -139,3 +139,47 @@ def test_init_creates_private_vault(tmp_path):
         os.umask(old)
     assert (tmp_path / "h").stat().st_mode & 0o777 == 0o700
     assert (tmp_path / "h" / "vault.key").stat().st_mode & 0o777 == 0o600
+
+
+def _append_many(path, worker, n):
+    led = Ledger(path)
+    for i in range(n):
+        led.append({"type": "test", "worker": worker, "i": i})
+
+
+def test_ledger_concurrent_appends_keep_chain(tmp_path):
+    import multiprocessing as mp
+
+    path = tmp_path / "ledger.jsonl"
+    ctx = mp.get_context("spawn")
+    procs = [ctx.Process(target=_append_many, args=(str(path), w, 25)) for w in range(4)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(60)
+        assert p.exitcode == 0
+    led = Ledger(path)
+    ok, msg = led.verify()
+    assert ok, msg
+    assert len(led.entries()) == 100
+    assert [e["seq"] for e in led.entries()] == list(range(100))
+
+
+def test_ledger_refuses_append_after_torn_write(tmp_path):
+    from cumulus_vault.ledger import LedgerError
+
+    path = tmp_path / "ledger.jsonl"
+    led = Ledger(path)
+    led.append({"type": "test"})
+    with open(path, "a") as f:
+        f.write('{"type": "partial"')
+    before = path.read_bytes()
+    with pytest.raises(LedgerError):
+        led.append({"type": "test"})
+    assert path.read_bytes() == before
+
+
+def test_ledger_file_is_private(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    Ledger(path).append({"type": "test"})
+    assert (path.stat().st_mode & 0o777) == 0o600
