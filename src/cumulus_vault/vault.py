@@ -128,8 +128,23 @@ class Vault:
         })
 
     # --- restore ----------------------------------------------------------
+    def _pruned_seqs(self, entries: list[dict] | None = None) -> set[int]:
+        entries = self.ledger.entries() if entries is None else entries
+        return {s for e in entries if e.get("type") == "prune" for s in e.get("pruned", [])}
+
+    def live_backups(self) -> list[dict]:
+        """Backup entries that have not been pruned, oldest first."""
+        entries = self.ledger.entries()
+        pruned = self._pruned_seqs(entries)
+        return [e for e in entries if e["type"] == "backup" and e["seq"] not in pruned]
+
     def _find(self, seq: int | None) -> dict:
-        backups = [e for e in self.ledger.entries() if e["type"] == "backup"]
+        entries = self.ledger.entries()
+        backups = [e for e in entries if e["type"] == "backup"]
+        pruned = self._pruned_seqs(entries)
+        if seq is not None and seq in pruned:
+            raise LookupError(f"backup {seq} was pruned")
+        backups = [e for e in backups if e["seq"] not in pruned]
         if not backups:
             raise LookupError("no backups recorded")
         if seq is None:
@@ -138,6 +153,46 @@ class Vault:
             if e["seq"] == seq:
                 return e
         raise LookupError(f"no backup with seq {seq}")
+
+    # --- retention --------------------------------------------------------
+    def prune(self, keep_last: int, apply: bool = False) -> dict:
+        """Drop all but the newest ``keep_last`` live backups.
+
+        Dry run by default: returns the plan without changing anything. With ``apply`` the
+        decision is first appended to the hash-chained ledger as a ``prune`` entry (so it is
+        tamper-evident and restore/verify skip those backups), then each backend object no
+        kept backup still references is retired. LocalBackend moves objects to
+        ``store/pruned/``; nothing is deleted. Refuses to run on a ledger that fails to verify.
+        """
+        if not isinstance(keep_last, int) or isinstance(keep_last, bool) or keep_last < 1:
+            raise ValueError("keep_last must be an integer >= 1 (the newest backup is always kept)")
+        ok, msg = self.ledger.verify()
+        if not ok:
+            raise RuntimeError(f"ledger check failed: {msg}; refusing to prune")
+        live = self.live_backups()
+        drop, keep = live[:-keep_last], live[-keep_last:]
+        plan = {
+            "keep": [e["seq"] for e in keep],
+            "prune": [e["seq"] for e in drop],
+            "applied": False,
+        }
+        if not apply or not drop:
+            return plan
+        self.ledger.append({
+            "type": "prune",
+            "pruned": plan["prune"],
+            "keep_last": keep_last,
+            "created_at": int(time.time()),
+        })
+        still_used = {(e["backend"], e["ref"]) for e in keep}
+        retired = []
+        for e in drop:
+            if e.get("backend") != self.backend.name or (e["backend"], e["ref"]) in still_used:
+                continue
+            if self.backend.retire(e["ref"]):
+                retired.append(e["seq"])
+        plan.update(applied=True, retired_objects=retired)
+        return plan
 
     def _fetch_plain(self, entry: dict, td: Path) -> tuple[Path, str, bool]:
         """Fetch and decrypt a backup. The flag is True if a retired key was needed."""

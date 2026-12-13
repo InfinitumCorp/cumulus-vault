@@ -33,6 +33,14 @@ class Backend:
         """
         raise NotImplementedError
 
+    def retire(self, ref: str) -> bool:
+        """Take object ``ref`` out of active storage after a prune.
+
+        Returns True if the object was moved aside, False if the backend cannot remove
+        objects (e.g. Filecoin deals persist until they expire). Never destroys data.
+        """
+        return False
+
 
 def _copy_capped(chunks, dest: Path, max_bytes: int | None, digest=None) -> None:
     """Write ``chunks`` to ``dest`` atomically (temp file + rename), enforcing ``max_bytes``.
@@ -107,6 +115,19 @@ class LocalBackend(Backend):
         if digest.hexdigest() != ref:
             Path(dest).unlink(missing_ok=True)
             raise StorageError(f"stored object {ref} is corrupt (content hash mismatch)")
+
+    @property
+    def pruned_dir(self) -> Path:
+        return self.root / "pruned"
+
+    def retire(self, ref: str) -> bool:
+        """Move a pruned object to ``<store>/pruned/`` (same filesystem, atomic). Not deleted."""
+        src = self._object_path(ref)
+        if not src.exists():
+            return False
+        self.pruned_dir.mkdir(mode=0o700, exist_ok=True)
+        os.replace(src, self.pruned_dir / ref)
+        return True
 
 
 class LighthouseBackend(Backend):

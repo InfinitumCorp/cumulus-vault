@@ -551,3 +551,95 @@ def test_local_backend_get_enforces_cap(tmp_path):
     with pytest.raises(StorageError, match="larger than"):
         be.get(ref, tmp_path / "out", max_bytes=3)
     assert not (tmp_path / "out").exists()
+
+
+# --- retention / prune -------------------------------------------------------
+
+def _n_backups(tmp_path, n):
+    v = make(tmp_path)
+    src = tmp_path / "src.txt"
+    entries = []
+    for i in range(n):
+        src.write_text(f"version {i}")
+        entries.append(v.backup(src))
+    return v, entries
+
+
+def test_prune_dry_run_changes_nothing(tmp_path):
+    v, entries = _n_backups(tmp_path, 3)
+    before = v.ledger.path.read_bytes()
+    plan = v.prune(1)
+    assert plan == {"keep": [entries[2]["seq"]], "prune": [entries[0]["seq"], entries[1]["seq"]], "applied": False}
+    assert v.ledger.path.read_bytes() == before
+    assert all((v.backend.root / e["ref"]).exists() for e in entries)
+
+
+def test_prune_apply_records_ledger_and_archives_objects(tmp_path):
+    v, entries = _n_backups(tmp_path, 3)
+    plan = v.prune(2, apply=True)
+    assert plan["applied"] and plan["prune"] == [entries[0]["seq"]] and plan["retired_objects"] == [entries[0]["seq"]]
+    last = v.ledger.entries()[-1]
+    assert last["type"] == "prune" and last["pruned"] == [entries[0]["seq"]]
+    assert v.ledger.verify()[0]
+    # moved aside, not deleted; kept objects untouched
+    assert not (v.backend.root / entries[0]["ref"]).exists()
+    assert (v.backend.pruned_dir / entries[0]["ref"]).exists()
+    assert (v.backend.root / entries[1]["ref"]).exists()
+    with pytest.raises(LookupError, match="pruned"):
+        v.restore(tmp_path / "out", seq=entries[0]["seq"])
+    v.restore(tmp_path / "out", seq=entries[1]["seq"])
+    assert [e["seq"] for e in v.live_backups()] == [entries[1]["seq"], entries[2]["seq"]]
+    # idempotent: nothing left to prune, no extra ledger entry
+    n = len(v.ledger.entries())
+    assert v.prune(2, apply=True)["prune"] == []
+    assert len(v.ledger.entries()) == n
+
+
+def test_prune_keeps_latest_for_default_restore_and_verify(tmp_path):
+    v, entries = _n_backups(tmp_path, 2)
+    v.prune(1, apply=True)
+    assert v.verify(record=False)["backup_seq"] == entries[1]["seq"]
+    v.restore(tmp_path / "out")
+    assert (tmp_path / "out" / "src.txt").read_text() == "version 1"
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, "2"])
+def test_prune_rejects_bad_keep_last(tmp_path, bad):
+    v, _ = _n_backups(tmp_path, 1)
+    with pytest.raises(ValueError):
+        v.prune(bad, apply=True)
+
+
+def test_prune_refuses_tampered_ledger(tmp_path):
+    v, entries = _n_backups(tmp_path, 2)
+    lines = v.ledger.path.read_text().splitlines()
+    e = json.loads(lines[0]); e["label"] = "evil"; lines[0] = json.dumps(e, sort_keys=True)
+    v.ledger.path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(RuntimeError, match="refusing to prune"):
+        v.prune(1, apply=True)
+    assert (v.backend.root / entries[0]["ref"]).exists()
+
+
+def test_prune_skips_objects_on_other_backends(tmp_path):
+    v, entries = _n_backups(tmp_path, 2)
+    retired = []
+    v.backend.name = "lighthouse-elsewhere"  # entries were written by "local"
+    v.backend.retire = lambda ref: retired.append(ref) or True
+    plan = v.prune(1, apply=True)
+    assert plan["prune"] == [entries[0]["seq"]] and plan["retired_objects"] == [] and retired == []
+
+
+def test_cli_prune(tmp_path, capsys):
+    home = tmp_path / "home"
+    src = tmp_path / "f.txt"; src.write_text("x")
+    assert main(["--home", str(home), "init"]) == 0
+    for _ in range(3):
+        assert main(["--home", str(home), "backup", str(src)]) == 0
+    capsys.readouterr()
+    assert main(["--home", str(home), "prune", "--keep-last", "1"]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out)["applied"] is False and "dry run" in out.err
+    assert main(["--home", str(home), "prune", "--keep-last", "1", "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["applied"] is True
+    assert main(["--home", str(home), "prune", "--keep-last", "0"]) == 1
+    assert main(["--home", str(home), "log"]) == 0

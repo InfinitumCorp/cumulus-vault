@@ -56,6 +56,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="replace existing paths in dest (old copies kept in dest/.cvault-replaced-*)")
     v = sub.add_parser("verify", help="check the ledger and test-restore a backup")
     v.add_argument("--seq", type=int)
+    pr = sub.add_parser("prune", help="retention: drop all but the newest N backups (dry run unless --apply)")
+    pr.add_argument("--keep-last", type=int, required=True, metavar="N", help="number of newest backups to keep (>= 1)")
+    pr.add_argument("--apply", action="store_true",
+                    help="record the prune in the ledger and move local objects to store/pruned/")
     sub.add_parser("log", help="show the backup ledger (exit 2 if its hash chain fails to verify)")
     sub.add_parser("anchor", help="timestamp the ledger head in Bitcoin (OpenTimestamps)")
     args = p.parse_args(argv)
@@ -92,6 +96,11 @@ def main(argv: list[str] | None = None) -> int:
             res = vault.verify(args.seq)
             print(json.dumps(res, indent=2))
             return 0 if res["ledger_ok"] and res.get("restore_ok") else 2
+        elif args.cmd == "prune":
+            plan = vault.prune(args.keep_last, apply=args.apply)
+            print(json.dumps(plan, indent=2))
+            if plan["prune"] and not plan["applied"]:
+                print("dry run: nothing changed; re-run with --apply to prune", file=sys.stderr)
         elif args.cmd == "anchor":
             ok, msg = vault.ledger.verify()
             if not ok:
