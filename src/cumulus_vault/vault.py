@@ -405,6 +405,10 @@ class Vault:
 
         Symlinks that are absolute or point outside the restore, and special files, are not
         recreated; the returned entry lists them under ``skipped``.
+
+        Staging directories already in ``dest`` (left by a restore that was killed, so they
+        may hold decrypted data) are listed under ``stale_staging``. They are not removed,
+        because one may belong to a restore that is still running.
         """
         entry = self._find(seq)
         dest = Path(dest)
@@ -413,6 +417,7 @@ class Vault:
             if sha != entry["plaintext_sha256"]:
                 raise crypto.DecryptionError("restored data does not match the recorded digest")
             dest.mkdir(parents=True, exist_ok=True)
+            stale = sorted(str(p) for p in dest.glob(".cvault-restore-*") if p.is_dir() and not p.is_symlink())
             staging = Path(tempfile.mkdtemp(prefix=".cvault-restore-", dir=dest))
             try:
                 with open(enc, "rb") as src, tarfile.open(fileobj=crypto.DecryptReader(key, src), mode="r:") as tar:
@@ -422,7 +427,8 @@ class Vault:
             finally:
                 if staging.exists():
                     _remove_tree(staging)
-        return {**entry, "skipped": skipped} if skipped else entry
+        extra = {"skipped": skipped, "stale_staging": stale}
+        return {**entry, **{k: found for k, found in extra.items() if found}}
 
     @staticmethod
     def _move_into_place(staging: Path, dest: Path, overwrite: bool) -> None:
