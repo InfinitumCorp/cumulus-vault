@@ -4,9 +4,12 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import contextlib
 import json
 import os
+import signal
 import sys
+import threading
 from pathlib import Path
 
 from . import crypto
@@ -35,7 +38,36 @@ def _master_from_env() -> bytes:
     return master
 
 
+@contextlib.contextmanager
+def _unwind_on_termination():
+    """Turn SIGTERM/SIGHUP into ``SystemExit`` so temporary and staging files are cleaned up.
+
+    Signals that are ignored (e.g. under nohup) or already handled are left alone.
+    """
+
+    def _exit(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    installed = []
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, name, None)
+            if signum is not None and signal.getsignal(signum) == signal.SIG_DFL:
+                signal.signal(signum, _exit)
+                installed.append(signum)
+    try:
+        yield
+    finally:
+        for signum in installed:
+            signal.signal(signum, signal.SIG_DFL)
+
+
 def main(argv: list[str] | None = None) -> int:
+    with _unwind_on_termination():
+        return _run(argv)
+
+
+def _run(argv: list[str] | None) -> int:
     p = argparse.ArgumentParser(prog="cvault", description="Encrypted, verifiable backups to Filecoin")
     p.add_argument("--home", default=os.environ.get("CVAULT_HOME", "~/.cumulus-vault"))
     p.add_argument("--backend", choices=["local", "lighthouse"], default=os.environ.get("CVAULT_BACKEND", "local"))
@@ -92,9 +124,20 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "backup":
             e = vault.backup(Path(args.path), args.label)
             print(f"Backup #{e['seq']} stored on {e['backend']}: {e['ref']}")
+            if e.get("excluded_vault_files_total"):
+                print(f"note: vault keys/store left out of the backup: "
+                      f"{', '.join(map(repr, e['excluded_vault_files']))}", file=sys.stderr)
+            if e.get("restore_skips_total"):
+                print(f"warning: {e['restore_skips_total']} link(s)/special file(s) will not be recreated on restore: "
+                      f"{', '.join(map(repr, e['restore_skips']))}", file=sys.stderr)
         elif args.cmd == "restore":
             e = vault.restore(Path(args.dest), args.seq, overwrite=args.force)
             print(f"Restored backup #{e['seq']} to {args.dest}")
+            for name in e.get("skipped", []):
+                print(f"warning: not restored (unsafe link or special file): {name!r}", file=sys.stderr)
+            for path in e.get("stale_staging", []):
+                print(f"warning: leftover from an interrupted restore, may hold decrypted data: {path!r} "
+                      "(remove it once no other restore is running)", file=sys.stderr)
         elif args.cmd == "verify":
             res = vault.verify(args.seq)
             print(json.dumps(res, indent=2))
