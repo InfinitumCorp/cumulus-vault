@@ -5,11 +5,16 @@ submits its SHA-256 to public OpenTimestamps calendars. The result is a standard
 so anyone can confirm with the official client (`ots upgrade` then `ots verify`) that the ledger
 existed at that time, after the calendars commit to Bitcoin (usually within a few hours).
 This proves the backup history was not rewritten later, without trusting Infinitum or a storage provider.
+
+A proof is evidence, so it is never overwritten: anchoring the same head again keeps the first
+(earliest, possibly upgraded) proof, and a ledger that no longer matches an anchored entry is refused.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import requests
@@ -51,6 +56,20 @@ def build_ots(digest: bytes, stamps: list[bytes]) -> bytes:
     return HEADER + OP_SHA256 + digest + body
 
 
+def _write_atomic(path: Path, data: bytes) -> None:
+    """Write via a temp file and rename, so a crash never leaves a truncated file at ``path``."""
+    fd, tmp = tempfile.mkstemp(prefix=".anchor-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def anchor(ledger_entries: list[dict], out_dir: Path, calendars=CALENDARS) -> tuple[Path, Path]:
     if not ledger_entries:
         raise LookupError("ledger is empty; nothing to anchor")
@@ -58,8 +77,21 @@ def anchor(ledger_entries: list[dict], out_dir: Path, calendars=CALENDARS) -> tu
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = out_dir / f"checkpoint-{head['seq']:06d}.json"
-    checkpoint.write_text(json.dumps({"seq": head["seq"], "ledger_head": head["entry_hash"]}, sort_keys=True) + "\n")
-    digest = hashlib.sha256(checkpoint.read_bytes()).digest()
+    content = (json.dumps({"seq": head["seq"], "ledger_head": head["entry_hash"]}, sort_keys=True) + "\n").encode()
+    digest = hashlib.sha256(content).digest()
     proof = checkpoint.with_suffix(checkpoint.suffix + ".ots")
-    proof.write_bytes(build_ots(digest, submit(digest, calendars)))
+    if proof.exists():
+        matches = proof.read_bytes().startswith(HEADER + OP_SHA256 + digest)
+        if not matches or (checkpoint.exists() and checkpoint.read_bytes() != content):
+            raise RuntimeError(
+                f"{proof} does not match ledger entry {head['seq']}: the ledger was rewritten or replaced, "
+                "or the anchor files were altered or damaged. Nothing was changed; keep these files as "
+                "evidence and move them elsewhere before anchoring again."
+            )
+        if not checkpoint.exists():
+            _write_atomic(checkpoint, content)
+        return checkpoint, proof
+    _write_atomic(checkpoint, content)
+    stamps = submit(digest, calendars)
+    _write_atomic(proof, build_ots(digest, stamps))
     return checkpoint, proof
