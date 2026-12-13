@@ -1,6 +1,7 @@
 import io
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -257,7 +258,7 @@ class _SwappingBackend(LocalBackend):
         super().__init__(root)
         self.payload = payload
 
-    def get(self, ref, dest):
+    def get(self, ref, dest, max_bytes=None):
         dest.write_bytes(self.payload)
 
 
@@ -311,3 +312,415 @@ def test_legacy_entry_without_ciphertext_digest_still_restores(tmp_path):
     v.restore(out)
     assert (out / "data" / "f.txt").read_text() == "old"
     assert v.verify(record=False)["restore_ok"] is True
+
+
+def _one_backup(tmp_path, text="new"):
+    v = make(tmp_path)
+    src = tmp_path / "data"
+    src.mkdir()
+    (src / "f.txt").write_text(text)
+    v.backup(src)
+    return v
+
+
+def test_failed_extract_leaves_no_partial_tree(tmp_path, monkeypatch):
+    import tarfile
+
+    v = _one_backup(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "keep.txt").write_text("user data")
+
+    def broken_extract(self, path, *a, **kw):
+        (Path(path) / "data").mkdir()
+        (Path(path) / "data" / "half.txt").write_text("partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(tarfile.TarFile, "extractall", broken_extract)
+    with pytest.raises(OSError, match="disk full"):
+        v.restore(out)
+    assert sorted(p.name for p in out.iterdir()) == ["keep.txt"]
+    assert (out / "keep.txt").read_text() == "user data"
+
+
+def test_restore_refuses_to_clobber_existing_paths(tmp_path):
+    v = _one_backup(tmp_path)
+    out = tmp_path / "out"
+    (out / "data").mkdir(parents=True)
+    (out / "data" / "f.txt").write_text("local edits")
+    with pytest.raises(FileExistsError, match="data"):
+        v.restore(out)
+    assert (out / "data" / "f.txt").read_text() == "local edits"
+    assert sorted(p.name for p in out.iterdir()) == ["data"]
+
+
+def test_restore_overwrite_keeps_replaced_copy(tmp_path):
+    v = _one_backup(tmp_path, text="from backup")
+    out = tmp_path / "out"
+    (out / "data").mkdir(parents=True)
+    (out / "data" / "f.txt").write_text("local edits")
+    v.restore(out, overwrite=True)
+    assert (out / "data" / "f.txt").read_text() == "from backup"
+    kept = list(out.glob(".cvault-replaced-*/data/f.txt"))
+    assert [p.read_text() for p in kept] == ["local edits"]
+    assert not list(out.glob(".cvault-restore-*"))
+
+
+def test_cli_restore_and_verify_exit_codes(tmp_path, capsys):
+    home = tmp_path / "h"
+    args = ["--home", str(home)]
+    (tmp_path / "f.txt").write_text("v1")
+    assert main([*args, "init"]) == 0
+    # nothing backed up yet
+    assert main([*args, "restore", str(tmp_path / "r")]) == 1
+    assert "no backups recorded" in capsys.readouterr().err
+    assert main([*args, "backup", str(tmp_path / "f.txt")]) == 0
+    assert main([*args, "restore", str(tmp_path / "r"), "--seq", "99"]) == 1
+    assert "no backup with seq 99" in capsys.readouterr().err
+    assert main([*args, "restore", str(tmp_path / "r")]) == 0
+    # second restore into the same place refuses, --force replaces
+    assert main([*args, "restore", str(tmp_path / "r")]) == 1
+    assert "would overwrite" in capsys.readouterr().err
+    assert main([*args, "restore", str(tmp_path / "r"), "--force"]) == 0
+    # corrupted store object: verify exits 2, restore exits 1
+    store = home / "store"
+    obj = next(p for p in store.iterdir() if p.is_file())
+    obj.write_bytes(obj.read_bytes()[:-1] + bytes([obj.read_bytes()[-1] ^ 1]))
+    assert main([*args, "verify"]) == 2
+    assert main([*args, "restore", str(tmp_path / "r2")]) == 1
+    assert not (tmp_path / "r2").exists()
+
+
+
+def test_cli_log_flags_tampered_ledger(tmp_path, capsys):
+    home = tmp_path / "h"
+    args = ["--home", str(home)]
+    (tmp_path / "f.txt").write_text("v1")
+    assert main([*args, "init"]) == 0
+    assert main([*args, "backup", str(tmp_path / "f.txt")]) == 0
+    assert main([*args, "backup", str(tmp_path / "f.txt"), "--label", "two"]) == 0
+    capsys.readouterr()
+    assert main([*args, "log"]) == 0
+    assert "ledger check failed" not in capsys.readouterr().err
+    ledger = home / "ledger.jsonl"
+    lines = ledger.read_text().splitlines()
+    lines[0] = lines[0].rstrip()[:-1] + ', "tampered": 1}'  # edit entry 1 after the fact
+    ledger.write_text("\n".join(lines) + "\n")
+    assert main([*args, "log"]) == 2
+    assert "ledger check failed" in capsys.readouterr().err
+
+
+# --- LighthouseBackend with a mocked HTTP layer -----------------------------
+import cumulus_vault.storage as storage_mod  # noqa: E402
+
+_GOOD_CID = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+
+
+class _FakeResponse:
+    def __init__(self, body=None, chunks=(), status=200, json_error=False):
+        self._body, self._chunks, self.status_code, self._json_error = body, chunks, status, json_error
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise storage_mod.requests.HTTPError(f"{self.status_code} error")
+
+    def json(self):
+        if self._json_error:
+            raise ValueError("not json")
+        return self._body
+
+    def iter_content(self, size):
+        yield from self._chunks
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+@pytest.fixture
+def lighthouse(monkeypatch):
+    monkeypatch.setenv("LIGHTHOUSE_API_KEY", "test-not-a-real-key")
+    return LighthouseBackend()
+
+
+def test_lighthouse_put_returns_valid_cid_and_sends_bearer(tmp_path, lighthouse, monkeypatch):
+    seen = {}
+
+    def fake_post(url, headers, files, timeout):
+        seen.update(url=url, auth=headers["Authorization"], name=files["file"][0])
+        return _FakeResponse({"Name": "x", "Hash": _GOOD_CID, "Size": "20"})
+
+    monkeypatch.setattr(storage_mod.requests, "post", fake_post)
+    src = tmp_path / "a.cvault"
+    src.write_bytes(b"0123456789")
+    assert lighthouse.put(src) == _GOOD_CID
+    assert seen == {"url": LighthouseBackend.UPLOAD, "auth": "Bearer test-not-a-real-key", "name": "a.cvault"}
+
+
+@pytest.mark.parametrize(
+    "resp",
+    [
+        _FakeResponse(json_error=True),
+        _FakeResponse(["not", "a", "dict"]),
+        _FakeResponse({"Name": "x"}),
+        _FakeResponse({"Hash": "../../api/v0/evil"}),
+        _FakeResponse({"Hash": 12345}),
+        _FakeResponse({"Hash": _GOOD_CID, "Size": "3"}),  # claims fewer bytes than uploaded
+    ],
+)
+def test_lighthouse_put_rejects_bad_responses(tmp_path, lighthouse, monkeypatch, resp):
+    monkeypatch.setattr(storage_mod.requests, "post", lambda *a, **k: resp)
+    src = tmp_path / "a.cvault"
+    src.write_bytes(b"0123456789")
+    with pytest.raises(StorageError):
+        lighthouse.put(src)
+
+
+def test_lighthouse_put_http_error_propagates(tmp_path, lighthouse, monkeypatch):
+    monkeypatch.setattr(storage_mod.requests, "post", lambda *a, **k: _FakeResponse(status=401))
+    src = tmp_path / "a.cvault"
+    src.write_bytes(b"x")
+    with pytest.raises(storage_mod.requests.HTTPError):
+        lighthouse.put(src)
+
+
+def test_lighthouse_get_streams_to_dest(tmp_path, lighthouse, monkeypatch):
+    urls = []
+
+    def fake_get(url, stream, timeout):
+        urls.append(url)
+        return _FakeResponse(chunks=[b"abc", b"", b"def"])
+
+    monkeypatch.setattr(storage_mod.requests, "get", fake_get)
+    lighthouse.get(_GOOD_CID, tmp_path / "out", max_bytes=6)
+    assert (tmp_path / "out").read_bytes() == b"abcdef"
+    assert urls == [LighthouseBackend.GATEWAY + _GOOD_CID]
+    assert [p.name for p in tmp_path.iterdir()] == ["out"]  # no .get-* temp left
+
+
+def test_lighthouse_get_caps_oversized_download_and_leaves_nothing(tmp_path, lighthouse, monkeypatch):
+    def endless():
+        while True:
+            yield b"x" * 1024
+
+    monkeypatch.setattr(storage_mod.requests, "get", lambda *a, **k: _FakeResponse(chunks=endless()))
+    (tmp_path / "out").write_bytes(b"previous")
+    with pytest.raises(StorageError, match="larger than"):
+        lighthouse.get(_GOOD_CID, tmp_path / "out", max_bytes=10_000)
+    assert (tmp_path / "out").read_bytes() == b"previous"  # untouched
+    assert [p.name for p in tmp_path.iterdir()] == ["out"]
+
+
+def test_lighthouse_get_mid_stream_failure_cleans_up(tmp_path, lighthouse, monkeypatch):
+    def broken():
+        yield b"partial"
+        raise storage_mod.requests.ConnectionError("reset")
+
+    monkeypatch.setattr(storage_mod.requests, "get", lambda *a, **k: _FakeResponse(chunks=broken()))
+    with pytest.raises(storage_mod.requests.ConnectionError):
+        lighthouse.get(_GOOD_CID, tmp_path / "out")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_vault_restore_caps_fetch_at_ledger_size(tmp_path):
+    """A backend serving more bytes than the ledger recorded is cut off before it is decrypted."""
+    src = tmp_path / "docs"
+    src.mkdir()
+    (src / "a.txt").write_text("hello")
+    v = make(tmp_path)
+    v.backup(src)
+    caps = []
+
+    class _Spy(LocalBackend):
+        def get(self, ref, dest, max_bytes=None):
+            caps.append(max_bytes)
+            return super().get(ref, dest, max_bytes)
+
+    v.backend = _Spy(tmp_path / "home" / "store")
+    v.restore(tmp_path / "out")
+    assert caps == [v._find(None)["encrypted_bytes"]]
+
+
+def test_local_backend_get_enforces_cap(tmp_path):
+    src = tmp_path / "blob"
+    src.write_bytes(b"payload")
+    be = LocalBackend(tmp_path / "store")
+    ref = be.put(src)
+    with pytest.raises(StorageError, match="larger than"):
+        be.get(ref, tmp_path / "out", max_bytes=3)
+    assert not (tmp_path / "out").exists()
+
+
+# --- retention / prune -------------------------------------------------------
+
+def _n_backups(tmp_path, n):
+    v = make(tmp_path)
+    src = tmp_path / "src.txt"
+    entries = []
+    for i in range(n):
+        src.write_text(f"version {i}")
+        entries.append(v.backup(src))
+    return v, entries
+
+
+def test_prune_dry_run_changes_nothing(tmp_path):
+    v, entries = _n_backups(tmp_path, 3)
+    before = v.ledger.path.read_bytes()
+    plan = v.prune(1)
+    assert plan == {"keep": [entries[2]["seq"]], "prune": [entries[0]["seq"], entries[1]["seq"]], "applied": False}
+    assert v.ledger.path.read_bytes() == before
+    assert all((v.backend.root / e["ref"]).exists() for e in entries)
+
+
+def test_prune_apply_records_ledger_and_archives_objects(tmp_path):
+    v, entries = _n_backups(tmp_path, 3)
+    plan = v.prune(2, apply=True)
+    assert plan["applied"] and plan["prune"] == [entries[0]["seq"]] and plan["retired_objects"] == [entries[0]["seq"]]
+    last = v.ledger.entries()[-1]
+    assert last["type"] == "prune" and last["pruned"] == [entries[0]["seq"]]
+    assert v.ledger.verify()[0]
+    # moved aside, not deleted; kept objects untouched
+    assert not (v.backend.root / entries[0]["ref"]).exists()
+    assert (v.backend.pruned_dir / entries[0]["ref"]).exists()
+    assert (v.backend.root / entries[1]["ref"]).exists()
+    with pytest.raises(LookupError, match="pruned"):
+        v.restore(tmp_path / "out", seq=entries[0]["seq"])
+    v.restore(tmp_path / "out", seq=entries[1]["seq"])
+    assert [e["seq"] for e in v.live_backups()] == [entries[1]["seq"], entries[2]["seq"]]
+    # idempotent: nothing left to prune, no extra ledger entry
+    n = len(v.ledger.entries())
+    assert v.prune(2, apply=True)["prune"] == []
+    assert len(v.ledger.entries()) == n
+
+
+def test_prune_keeps_latest_for_default_restore_and_verify(tmp_path):
+    v, entries = _n_backups(tmp_path, 2)
+    v.prune(1, apply=True)
+    assert v.verify(record=False)["backup_seq"] == entries[1]["seq"]
+    v.restore(tmp_path / "out")
+    assert (tmp_path / "out" / "src.txt").read_text() == "version 1"
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, "2"])
+def test_prune_rejects_bad_keep_last(tmp_path, bad):
+    v, _ = _n_backups(tmp_path, 1)
+    with pytest.raises(ValueError):
+        v.prune(bad, apply=True)
+
+
+def test_prune_refuses_tampered_ledger(tmp_path):
+    v, entries = _n_backups(tmp_path, 2)
+    lines = v.ledger.path.read_text().splitlines()
+    e = json.loads(lines[0]); e["label"] = "evil"; lines[0] = json.dumps(e, sort_keys=True)
+    v.ledger.path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(RuntimeError, match="refusing to prune"):
+        v.prune(1, apply=True)
+    assert (v.backend.root / entries[0]["ref"]).exists()
+
+
+def test_prune_skips_objects_on_other_backends(tmp_path):
+    v, entries = _n_backups(tmp_path, 2)
+    retired = []
+    v.backend.name = "lighthouse-elsewhere"  # entries were written by "local"
+    v.backend.retire = lambda ref: retired.append(ref) or True
+    plan = v.prune(1, apply=True)
+    assert plan["prune"] == [entries[0]["seq"]] and plan["retired_objects"] == [] and retired == []
+
+
+def test_cli_prune(tmp_path, capsys):
+    home = tmp_path / "home"
+    src = tmp_path / "f.txt"; src.write_text("x")
+    assert main(["--home", str(home), "init"]) == 0
+    for _ in range(3):
+        assert main(["--home", str(home), "backup", str(src)]) == 0
+    capsys.readouterr()
+    assert main(["--home", str(home), "prune", "--keep-last", "1"]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out)["applied"] is False and "dry run" in out.err
+    assert main(["--home", str(home), "prune", "--keep-last", "1", "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["applied"] is True
+    assert main(["--home", str(home), "prune", "--keep-last", "0"]) == 1
+    assert main(["--home", str(home), "log"]) == 0
+
+
+# --- status -----------------------------------------------------------------
+def test_status_fresh_vault_is_healthy(tmp_path):
+    v = make(tmp_path)
+    st = v.status()
+    assert st["healthy"] and st["problems"] == []
+    assert st["key"] == {"present": True, "format": "inf512-v1", "mode": "0o600", "retired": 0}
+    assert st["ledger"]["ok"] and st["ledger"]["entries"] == 0
+    assert st["backups"]["live"] == 0 and st["backups"]["latest"] is None
+    assert st["last_verify"] is None and st["anchors"] == 0
+
+
+def test_status_counts_backups_prune_and_verify(tmp_path):
+    v = make(tmp_path)
+    src = tmp_path / "f.txt"
+    for i in range(3):
+        src.write_text(f"v{i}")
+        v.backup(src, label=f"b{i}")
+    v.prune(1, apply=True)
+    v.verify()
+    st = v.status()
+    assert st["healthy"]
+    assert st["backups"]["live"] == 1 and st["backups"]["pruned"] == 2
+    assert st["backups"]["latest"]["seq"] == 2 and st["backups"]["latest"]["label"] == "b2"
+    assert st["backups"]["live_encrypted_bytes"] == st["backups"]["latest"]["encrypted_bytes"] > 0
+    assert st["last_verify"]["restore_ok"] is True and st["last_verify"]["backup_seq"] == 2
+
+
+def test_status_does_not_modify_the_vault(tmp_path):
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("x")
+    v.backup(tmp_path / "f")
+    before = v.ledger.path.read_bytes()
+    v.status()
+    assert v.ledger.path.read_bytes() == before
+
+
+def test_status_reports_missing_key_and_loose_permissions(tmp_path):
+    v = Vault(tmp_path / "home", LocalBackend(tmp_path / "home" / "store"))
+    st = v.status()
+    assert not st["healthy"] and st["key"]["present"] is False
+    assert any("no vault key" in p for p in st["problems"])
+    v.init()
+    if os.name == "posix":
+        os.chmod(v.key_path, 0o644)
+        st = v.status()
+        assert not st["healthy"] and any("group/others" in p for p in st["problems"])
+
+
+def test_status_reports_tampered_or_corrupt_ledger(tmp_path):
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("x")
+    v.backup(tmp_path / "f", label="a")
+    lines = v.ledger.path.read_text().splitlines()
+    v.ledger.path.write_text(lines[0].replace('"a"', '"evil"') + "\n")
+    st = v.status()
+    assert not st["healthy"] and st["ledger"]["ok"] is False
+    v.ledger.path.write_text("{not json\n")
+    st = v.status()
+    assert not st["healthy"] and "unreadable" in st["ledger"]["detail"]
+
+
+def test_status_flags_failed_last_verify(tmp_path):
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("x")
+    e = v.backup(tmp_path / "f")
+    (tmp_path / "home" / "store" / e["ref"]).write_bytes(b"garbage")
+    assert v.verify()["restore_ok"] is False
+    st = v.status()
+    assert not st["healthy"] and st["last_verify"]["restore_ok"] is False
+
+
+def test_cli_status_exit_codes(tmp_path, capsys):
+    args = ["--home", str(tmp_path / "h")]
+    assert main([*args, "status"]) == 2  # no key yet
+    assert main([*args, "init"]) == 0
+    capsys.readouterr()
+    assert main([*args, "status"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["healthy"] is True and out["backend"] == "local"

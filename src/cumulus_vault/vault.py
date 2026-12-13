@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import tarfile
 import tempfile
 import time
@@ -20,6 +21,11 @@ def _sha256_file(path: Path) -> str:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def _remove_tree(path: Path) -> None:
+    """Remove a staging directory this module created (never user data)."""
+    shutil.rmtree(path, ignore_errors=True)
 
 
 class Vault:
@@ -122,8 +128,23 @@ class Vault:
         })
 
     # --- restore ----------------------------------------------------------
+    def _pruned_seqs(self, entries: list[dict] | None = None) -> set[int]:
+        entries = self.ledger.entries() if entries is None else entries
+        return {s for e in entries if e.get("type") == "prune" for s in e.get("pruned", [])}
+
+    def live_backups(self) -> list[dict]:
+        """Backup entries that have not been pruned, oldest first."""
+        entries = self.ledger.entries()
+        pruned = self._pruned_seqs(entries)
+        return [e for e in entries if e["type"] == "backup" and e["seq"] not in pruned]
+
     def _find(self, seq: int | None) -> dict:
-        backups = [e for e in self.ledger.entries() if e["type"] == "backup"]
+        entries = self.ledger.entries()
+        backups = [e for e in entries if e["type"] == "backup"]
+        pruned = self._pruned_seqs(entries)
+        if seq is not None and seq in pruned:
+            raise LookupError(f"backup {seq} was pruned")
+        backups = [e for e in backups if e["seq"] not in pruned]
         if not backups:
             raise LookupError("no backups recorded")
         if seq is None:
@@ -133,10 +154,50 @@ class Vault:
                 return e
         raise LookupError(f"no backup with seq {seq}")
 
+    # --- retention --------------------------------------------------------
+    def prune(self, keep_last: int, apply: bool = False) -> dict:
+        """Drop all but the newest ``keep_last`` live backups.
+
+        Dry run by default: returns the plan without changing anything. With ``apply`` the
+        decision is first appended to the hash-chained ledger as a ``prune`` entry (so it is
+        tamper-evident and restore/verify skip those backups), then each backend object no
+        kept backup still references is retired. LocalBackend moves objects to
+        ``store/pruned/``; nothing is deleted. Refuses to run on a ledger that fails to verify.
+        """
+        if not isinstance(keep_last, int) or isinstance(keep_last, bool) or keep_last < 1:
+            raise ValueError("keep_last must be an integer >= 1 (the newest backup is always kept)")
+        ok, msg = self.ledger.verify()
+        if not ok:
+            raise RuntimeError(f"ledger check failed: {msg}; refusing to prune")
+        live = self.live_backups()
+        drop, keep = live[:-keep_last], live[-keep_last:]
+        plan = {
+            "keep": [e["seq"] for e in keep],
+            "prune": [e["seq"] for e in drop],
+            "applied": False,
+        }
+        if not apply or not drop:
+            return plan
+        self.ledger.append({
+            "type": "prune",
+            "pruned": plan["prune"],
+            "keep_last": keep_last,
+            "created_at": int(time.time()),
+        })
+        still_used = {(e["backend"], e["ref"]) for e in keep}
+        retired = []
+        for e in drop:
+            if e.get("backend") != self.backend.name or (e["backend"], e["ref"]) in still_used:
+                continue
+            if self.backend.retire(e["ref"]):
+                retired.append(e["seq"])
+        plan.update(applied=True, retired_objects=retired)
+        return plan
+
     def _fetch_plain(self, entry: dict, td: Path) -> tuple[Path, str, bool]:
         """Fetch and decrypt a backup. The flag is True if a retired key was needed."""
         enc = td / "fetched.cvault"
-        self.backend.get(entry["ref"], enc)
+        self.backend.get(entry["ref"], enc, max_bytes=entry.get("encrypted_bytes"))
         self._check_ciphertext(entry, enc)
         plain = td / "payload.tar"
         first_error: Exception | None = None
@@ -163,16 +224,113 @@ class Vault:
         if expected is not None and _sha256_file(enc) != expected:
             raise StorageError(f"backup {entry.get('seq')}: fetched ciphertext does not match the ledger digest")
 
-    def restore(self, dest: Path, seq: int | None = None) -> dict:
+    def restore(self, dest: Path, seq: int | None = None, overwrite: bool = False) -> dict:
+        """Restore a backup into ``dest``.
+
+        The archive is extracted into a staging directory next to ``dest`` (same filesystem)
+        and only moved into place once extraction fully succeeded, so a failed or interrupted
+        restore never leaves a partial tree in ``dest``. Existing paths in ``dest`` are not
+        touched unless ``overwrite`` is set; replaced paths are then kept under
+        ``dest/.cvault-replaced-<ns>/`` rather than deleted.
+        """
         entry = self._find(seq)
+        dest = Path(dest)
         with tempfile.TemporaryDirectory() as td:
             plain, sha, _ = self._fetch_plain(entry, Path(td))
             if sha != entry["plaintext_sha256"]:
                 raise crypto.DecryptionError("restored data does not match the recorded digest")
-            Path(dest).mkdir(parents=True, exist_ok=True)
-            with tarfile.open(plain) as tar:
-                tar.extractall(dest, filter="data")  # blocks path traversal and special files
+            dest.mkdir(parents=True, exist_ok=True)
+            staging = Path(tempfile.mkdtemp(prefix=".cvault-restore-", dir=dest))
+            try:
+                with tarfile.open(plain) as tar:
+                    tar.extractall(staging, filter="data")  # blocks path traversal and special files
+                self._move_into_place(staging, dest, overwrite)
+            finally:
+                if staging.exists():
+                    _remove_tree(staging)
         return entry
+
+    @staticmethod
+    def _move_into_place(staging: Path, dest: Path, overwrite: bool) -> None:
+        names = sorted(p.name for p in staging.iterdir())
+        clashes = [n for n in names if os.path.lexists(dest / n)]
+        if clashes and not overwrite:
+            raise FileExistsError(
+                f"restore would overwrite existing paths in {dest}: {', '.join(clashes)} "
+                "(choose an empty destination or pass overwrite/--force)"
+            )
+        if clashes:
+            keep = dest / f".cvault-replaced-{time.time_ns()}"
+            keep.mkdir(mode=0o700)
+            for n in clashes:
+                os.replace(dest / n, keep / n)
+        for n in names:
+            os.replace(staging / n, dest / n)
+
+    # --- status -------------------------------------------------------------
+    def status(self) -> dict:
+        """Read-only health summary of the vault. Never reads key material or contacts the backend.
+
+        ``problems`` lists anything that needs attention: a missing key, a key file other users
+        can access, a ledger that fails its hash-chain check (or cannot be parsed), or a most
+        recent verification that failed. An empty list means healthy.
+        """
+        problems: list[str] = []
+        key: dict = {"present": self.key_path.exists()}
+        if key["present"]:
+            st = self.key_path.stat()
+            key["format"] = {64: "inf512-v1", 32: "legacy-256"}.get(st.st_size, f"unexpected ({st.st_size} bytes)")
+            key["mode"] = oct(st.st_mode & 0o777)
+            if st.st_size not in (32, 64):
+                problems.append(f"key file is {st.st_size} bytes; expected 32 or 64")
+            if os.name == "posix" and st.st_mode & 0o077:
+                problems.append(f"key file {self.key_path} is accessible by group/others ({key['mode']}); run chmod 600")
+        else:
+            problems.append("no vault key (run `cvault init` or `cvault master-env`)")
+        key["retired"] = len(list(self.retired_dir.glob("*.key"))) if self.retired_dir.is_dir() else 0
+
+        result: dict = {"home": str(self.home), "backend": self.backend.name, "key": key}
+        try:
+            entries = self.ledger.entries()
+            ok, msg = self.ledger.verify()
+        except (ValueError, OSError) as e:  # unparseable line or unreadable file
+            entries, ok, msg = [], False, f"ledger unreadable: {e}"
+        result["ledger"] = {"ok": ok, "detail": msg, "entries": len(entries)}
+        if not ok:
+            problems.append(f"ledger check failed: {msg}")
+
+        pruned = self._pruned_seqs(entries)
+        backups = [e for e in entries if e.get("type") == "backup"]
+        live = [e for e in backups if e.get("seq") not in pruned]
+        result["backups"] = {
+            "live": len(live),
+            "pruned": len([e for e in backups if e.get("seq") in pruned]),
+            "live_encrypted_bytes": sum(int(e.get("encrypted_bytes") or 0) for e in live),
+            "latest": None,
+        }
+        if live:
+            last = live[-1]
+            result["backups"]["latest"] = {
+                k: last.get(k) for k in ("seq", "label", "backend", "created_at", "encrypted_bytes")
+            }
+
+        verifies = [e for e in entries if e.get("type") == "verify"]
+        result["last_verify"] = None
+        if verifies:
+            r = verifies[-1].get("result") or {}
+            result["last_verify"] = {
+                "seq": verifies[-1].get("seq"),
+                "created_at": verifies[-1].get("created_at"),
+                "backup_seq": r.get("backup_seq"),
+                "restore_ok": bool(r.get("restore_ok")),
+            }
+            if not r.get("restore_ok"):
+                problems.append(f"last verification (ledger entry {verifies[-1].get('seq')}) failed")
+        anchors = self.home / "anchors"
+        result["anchors"] = len(list(anchors.glob("*.ots"))) if anchors.is_dir() else 0
+        result["problems"] = problems
+        result["healthy"] = not problems
+        return result
 
     # --- verification -----------------------------------------------------
     def verify(self, seq: int | None = None, record: bool = True) -> dict:
