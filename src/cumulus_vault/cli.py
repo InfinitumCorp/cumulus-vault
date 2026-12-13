@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="replace existing paths in dest (old copies kept in dest/.cvault-replaced-*)")
     v = sub.add_parser("verify", help="check the ledger and test-restore a backup")
     v.add_argument("--seq", type=int)
-    sub.add_parser("log", help="show the backup ledger")
+    sub.add_parser("log", help="show the backup ledger (exit 2 if its hash chain fails to verify)")
     sub.add_parser("anchor", help="timestamp the ledger head in Bitcoin (OpenTimestamps)")
     args = p.parse_args(argv)
 
@@ -101,6 +101,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "log":
             for e in vault.ledger.entries():
                 print(json.dumps(e, sort_keys=True))
+            ok, msg = vault.ledger.verify()
+            if not ok:
+                print(f"warning: ledger check failed: {msg}", file=sys.stderr)
+                return 2
     except Exception as e:  # noqa: BLE001
         print(f"error: {e}", file=sys.stderr)
         return 1

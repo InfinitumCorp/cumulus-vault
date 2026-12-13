@@ -391,6 +391,25 @@ def test_cli_restore_and_verify_exit_codes(tmp_path, capsys):
     assert not (tmp_path / "r2").exists()
 
 
+
+def test_cli_log_flags_tampered_ledger(tmp_path, capsys):
+    home = tmp_path / "h"
+    args = ["--home", str(home)]
+    (tmp_path / "f.txt").write_text("v1")
+    assert main([*args, "init"]) == 0
+    assert main([*args, "backup", str(tmp_path / "f.txt")]) == 0
+    assert main([*args, "backup", str(tmp_path / "f.txt"), "--label", "two"]) == 0
+    capsys.readouterr()
+    assert main([*args, "log"]) == 0
+    assert "ledger check failed" not in capsys.readouterr().err
+    ledger = home / "ledger.jsonl"
+    lines = ledger.read_text().splitlines()
+    lines[0] = lines[0].rstrip()[:-1] + ', "tampered": 1}'  # edit entry 1 after the fact
+    ledger.write_text("\n".join(lines) + "\n")
+    assert main([*args, "log"]) == 2
+    assert "ledger check failed" in capsys.readouterr().err
+
+
 # --- LighthouseBackend with a mocked HTTP layer -----------------------------
 import cumulus_vault.storage as storage_mod  # noqa: E402
 
