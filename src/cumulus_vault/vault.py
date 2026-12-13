@@ -105,14 +105,25 @@ class Vault:
 
     # --- backup -----------------------------------------------------------
     def backup(self, source: Path, label: str | None = None) -> dict:
+        """Archive ``source``, encrypt it and store it. No plaintext copy is written to disk.
+
+        The tar stream is produced twice: once only to measure it (the archive header needs the
+        chunk count) and once straight into the encryptor. If the source changes size enough
+        between the passes to alter that count, the backup fails and nothing is recorded.
+        """
         source = Path(source)
+        key = self._key()
+        counter = crypto.ByteCounter()
+        self._write_tar(source, counter)
         with tempfile.TemporaryDirectory() as td:
-            tar_path = Path(td) / "payload.tar"
-            with tarfile.open(tar_path, "w") as tar:
-                tar.add(source, arcname=source.name)
             enc_path = Path(td) / "payload.cvault"
-            with open(tar_path, "rb") as src, open(enc_path, "wb") as dst:
-                plain_sha = crypto.encrypt_stream(self._key(), src, dst)
+            try:
+                with open(enc_path, "wb") as dst:
+                    writer = crypto.EncryptWriter(key, dst, counter.size)
+                    self._write_tar(source, writer)
+                    plain_sha = writer.finish()
+            except crypto.SourceChangedError as e:
+                raise RuntimeError(f"{source} changed during backup ({e}); nothing was stored, try again") from e
             enc_sha = _sha256_file(enc_path)
             ref = self.backend.put(enc_path)
             size = enc_path.stat().st_size
@@ -127,6 +138,11 @@ class Vault:
             "encrypted_sha256": enc_sha,
             "created_at": int(time.time()),
         })
+
+    @staticmethod
+    def _write_tar(source: Path, sink) -> None:
+        with tarfile.open(fileobj=sink, mode="w|") as tar:
+            tar.add(source, arcname=source.name)
 
     # --- restore ----------------------------------------------------------
     def _pruned_seqs(self, entries: list[dict] | None = None) -> set[int]:

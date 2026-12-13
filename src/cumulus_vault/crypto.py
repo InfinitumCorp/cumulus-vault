@@ -124,6 +124,63 @@ def _encrypt_stream_v3(key: bytes, src: BinaryIO, dst: BinaryIO) -> str:
     return h.hexdigest()
 
 
+class SourceChangedError(Exception):
+    """The plaintext did not match the size it had when the archive header was written."""
+
+
+class ByteCounter:
+    """Write-only sink that only counts bytes (sizing pass for ``EncryptWriter``)."""
+
+    def __init__(self) -> None:
+        self.size = 0
+
+    def write(self, data: bytes) -> int:
+        self.size += len(data)
+        return len(data)
+
+
+class EncryptWriter:
+    """Write-only file object that seals a CVAULT03 archive into ``dst`` as data arrives.
+
+    The container header and every chunk's info string carry the chunk count, so the total
+    plaintext size must be known up front. At most about one chunk of plaintext is held in
+    memory and none is written to disk. ``finish`` must be called once all data is written;
+    it raises ``SourceChangedError`` (as ``write`` may) if the data no longer fits the count.
+    """
+
+    def __init__(self, key: bytes, dst: BinaryIO, size: int):
+        self._master = _normalize_master(key)
+        self._dst = dst
+        self._n = max(1, -(-size // CHUNK))
+        self._i = 0
+        self._buf = bytearray()
+        self._hash = hashlib.sha256()
+        dst.write(MAGIC_V3 + struct.pack(">II", self._n, 0))
+
+    def write(self, data: bytes) -> int:
+        self._buf += data
+        while len(self._buf) > CHUNK:  # keep the tail back: the last chunk is sealed by finish()
+            if self._i >= self._n - 1:
+                raise SourceChangedError("data is larger than it was when sized")
+            self._seal(bytes(self._buf[:CHUNK]))
+            del self._buf[:CHUNK]
+        return len(data)
+
+    def _seal(self, pt: bytes) -> None:
+        env = _seal_chunk(self._master, self._i, self._n, pt)
+        self._dst.write(struct.pack(">I", len(env)) + env)
+        self._hash.update(pt)
+        self._i += 1
+
+    def finish(self) -> str:
+        """Seal the final chunk. Returns the sha256 hex digest of the plaintext."""
+        if self._i != self._n - 1:
+            raise SourceChangedError("data is smaller than it was when sized")
+        self._seal(bytes(self._buf))
+        self._buf.clear()
+        return self._hash.hexdigest()
+
+
 # --- v3 reader ---------------------------------------------------------------
 def _open_chunk(master: bytes, i: int, n: int, env: bytes) -> bytes:
     info = _chunk_info(i, n)

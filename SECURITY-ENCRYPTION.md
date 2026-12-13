@@ -17,6 +17,14 @@ upstream commit `6d7b7751354059ee594cf3635e9cdf07780da371`); the Python port liv
 | Ledger integrity (not secrecy) | `ledger.jsonl` is a SHA-256 hash chain, anchored to Bitcoin via OpenTimestamps (`cvault anchor`). It is deliberately plaintext — see limits below |
 | Legacy vaults | CVAULT01 archives (ChaCha20-Poly1305, cvault ≤ 0.2.0) remain fully readable; a legacy 32-byte key file still works and gains 512-bit material via HKDF-SHA-512 (`crypto._normalize_master`) for new backups |
 
+## Plaintext on disk
+
+- **Backup** writes no plaintext copy: the tar stream goes straight into the encryptor
+  (`crypto.EncryptWriter`), and only ciphertext reaches the temporary directory.
+- **Restore and verify** still write the decrypted tar to a temporary directory, which is
+  removed afterwards (not securely wiped). Point `TMPDIR` at an encrypted or in-memory
+  filesystem if that matters.
+
 ## Key handling
 
 - `cvault init` writes a fresh **64-byte master** (`random_master()`) to `<home>/vault.key`,

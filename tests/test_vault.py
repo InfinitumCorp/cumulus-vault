@@ -811,3 +811,88 @@ def test_cli_status_exit_codes(tmp_path, capsys):
     assert main([*args, "status"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["healthy"] is True and out["backend"] == "local"
+
+
+# --- streaming backup -----------------------------------------------------------
+@pytest.mark.parametrize("size", [
+    0, 1, 15, 16, crypto.CHUNK - 1, crypto.CHUNK, crypto.CHUNK + 1,
+    crypto.CHUNK + 16, 2 * crypto.CHUNK, 2 * crypto.CHUNK + 5,
+])
+def test_encrypt_writer_chunk_boundaries(size):
+    key = crypto.generate_key()
+    data = os.urandom(size)
+    enc = io.BytesIO()
+    writer = crypto.EncryptWriter(key, enc, size)
+    for i in range(0, size, 10240):
+        writer.write(data[i:i + 10240])
+    digest = writer.finish()
+    enc.seek(0)
+    out = io.BytesIO()
+    assert crypto.decrypt_stream(key, enc, out) == digest
+    assert out.getvalue() == data
+
+
+@pytest.mark.parametrize("declared,actual", [
+    (10, crypto.CHUNK + 1),
+    (crypto.CHUNK + 1, 10),
+    (2 * crypto.CHUNK, 2 * crypto.CHUNK + 1),
+])
+def test_encrypt_writer_rejects_size_changing_chunk_count(declared, actual):
+    writer = crypto.EncryptWriter(crypto.generate_key(), io.BytesIO(), declared)
+    with pytest.raises(crypto.SourceChangedError):
+        writer.write(bytes(actual))
+        writer.finish()
+
+
+def test_backup_writes_no_plaintext_to_disk(tmp_path, monkeypatch):
+    import tempfile
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    marker = b"TOP-SECRET-PLAINTEXT-MARKER"
+    src = tmp_path / "secret.bin"
+    src.write_bytes(marker * 100_000)  # several chunks
+    v = make(tmp_path)
+    seen = {}
+    real_put = v.backend.put
+
+    def put(path):
+        seen.update({p.name: marker in p.read_bytes() for p in scratch.rglob("*") if p.is_file()})
+        return real_put(path)
+
+    monkeypatch.setattr(v.backend, "put", put)
+    v.backup(src)
+    assert seen == {"payload.cvault": False}
+    out = tmp_path / "out"
+    v.restore(out)
+    assert (out / "secret.bin").read_bytes() == src.read_bytes()
+
+
+@pytest.mark.parametrize("before,after", [(10, 3 * crypto.CHUNK), (3 * crypto.CHUNK, 10)])
+def test_backup_fails_cleanly_if_source_changes_between_passes(tmp_path, monkeypatch, before, after):
+    src = tmp_path / "growing.log"
+    src.write_bytes(bytes(before))
+    v = make(tmp_path)
+    real = Vault._write_tar
+    calls = []
+
+    def write_tar(source, sink):
+        if calls:
+            src.write_bytes(bytes(after))
+        calls.append(1)
+        real(source, sink)
+
+    monkeypatch.setattr(Vault, "_write_tar", staticmethod(write_tar))
+    with pytest.raises(RuntimeError, match="changed during backup"):
+        v.backup(src)
+    assert v.ledger.entries() == []
+    store = v.backend.root
+    assert not store.exists() or list(store.iterdir()) == []
+
+
+def test_backup_missing_source_records_nothing(tmp_path):
+    v = make(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        v.backup(tmp_path / "nope")
+    assert v.ledger.entries() == []
