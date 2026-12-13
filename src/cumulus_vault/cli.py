@@ -92,9 +92,14 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "backup":
             e = vault.backup(Path(args.path), args.label)
             print(f"Backup #{e['seq']} stored on {e['backend']}: {e['ref']}")
+            if e.get("restore_skips_total"):
+                print(f"warning: {e['restore_skips_total']} link(s)/special file(s) will not be recreated on restore: "
+                      f"{', '.join(map(repr, e['restore_skips']))}", file=sys.stderr)
         elif args.cmd == "restore":
             e = vault.restore(Path(args.dest), args.seq, overwrite=args.force)
             print(f"Restored backup #{e['seq']} to {args.dest}")
+            for name in e.get("skipped", []):
+                print(f"warning: not restored (unsafe link or special file): {name!r}", file=sys.stderr)
         elif args.cmd == "verify":
             res = vault.verify(args.seq)
             print(json.dumps(res, indent=2))

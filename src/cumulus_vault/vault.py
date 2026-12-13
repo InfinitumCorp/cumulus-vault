@@ -24,6 +24,31 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+# Members the "data" filter rejects that are safe to leave out: nothing is written for them.
+# Anything else it rejects (e.g. path traversal) still aborts the whole restore.
+_SKIPPABLE = (tarfile.AbsoluteLinkError, tarfile.LinkOutsideDestinationError, tarfile.SpecialFileError)
+_MAX_RECORDED_SKIPS = 20
+
+
+def _restore_filter(skipped: list[str]):
+    """``data`` extraction filter that skips unsafe links/special files instead of aborting.
+
+    The names of skipped members are appended to ``skipped``.
+    """
+
+    def _filter(member: tarfile.TarInfo, dest_path: str) -> tarfile.TarInfo | None:
+        if member.islnk() and member.linkname in skipped:  # hardlink to something left out
+            skipped.append(member.name)
+            return None
+        try:
+            return tarfile.data_filter(member, dest_path)
+        except _SKIPPABLE:
+            skipped.append(member.name)
+            return None
+
+    return _filter
+
+
 def _remove_tree(path: Path) -> None:
     """Remove a staging directory this module created (never user data)."""
     shutil.rmtree(path, ignore_errors=True)
@@ -110,9 +135,14 @@ class Vault:
         The tar stream is produced twice: once only to measure it (the archive header needs the
         chunk count) and once straight into the encryptor. If the source changes size enough
         between the passes to alter that count, the backup fails and nothing is recorded.
+
+        A ``source`` that is itself a symlink is followed. Links and special files inside it that
+        ``restore`` will refuse to recreate are listed in the entry's ``restore_skips``.
         """
         source = Path(source)
         key = self._key()
+        if source.exists() and not (source.is_file() or source.is_dir()):
+            raise ValueError(f"{source} is not a regular file or directory")
         counter = crypto.ByteCounter()
         self._write_tar(source, counter)
         with tempfile.TemporaryDirectory() as td:
@@ -125,6 +155,7 @@ class Vault:
             except crypto.SourceChangedError as e:
                 raise RuntimeError(f"{source} changed during backup ({e}); nothing was stored, try again") from e
             enc_sha = _sha256_file(enc_path)
+            skips = writer.restore_skips
             ref = self.backend.put(enc_path)
             size = enc_path.stat().st_size
         return self.ledger.append({
@@ -137,12 +168,22 @@ class Vault:
             "encrypted_bytes": size,
             "encrypted_sha256": enc_sha,
             "created_at": int(time.time()),
+            **({"restore_skips": skips[:_MAX_RECORDED_SKIPS], "restore_skips_total": len(skips)} if skips else {}),
         })
 
     @staticmethod
     def _write_tar(source: Path, sink) -> None:
+        """Tar ``source`` into ``sink``, setting ``sink.restore_skips`` to what restore will leave out."""
+        sink.restore_skips = skips = []
+        check = _restore_filter(skips)
+
+        def _note(member: tarfile.TarInfo) -> tarfile.TarInfo:
+            check(member, os.path.abspath(os.sep + "cvault-restore-check"))
+            return member  # still archived; only reported
+
         with tarfile.open(fileobj=sink, mode="w|") as tar:
-            tar.add(source, arcname=source.name)
+            # tar.add stores a symlink as a link: follow a symlinked source, keeping its name.
+            tar.add(source.resolve() if source.is_symlink() else source, arcname=source.name, filter=_note)
 
     # --- restore ----------------------------------------------------------
     def _pruned_seqs(self, entries: list[dict] | None = None) -> set[int]:
@@ -295,6 +336,9 @@ class Vault:
         restore never leaves a partial tree in ``dest``. Existing paths in ``dest`` are not
         touched unless ``overwrite`` is set; replaced paths are then kept under
         ``dest/.cvault-replaced-<ns>/`` rather than deleted.
+
+        Symlinks that are absolute or point outside the restore, and special files, are not
+        recreated; the returned entry lists them under ``skipped``.
         """
         entry = self._find(seq)
         dest = Path(dest)
@@ -306,12 +350,13 @@ class Vault:
             staging = Path(tempfile.mkdtemp(prefix=".cvault-restore-", dir=dest))
             try:
                 with open(enc, "rb") as src, tarfile.open(fileobj=crypto.DecryptReader(key, src), mode="r:") as tar:
-                    tar.extractall(staging, filter="data")  # blocks path traversal and special files
+                    skipped: list[str] = []
+                    tar.extractall(staging, filter=_restore_filter(skipped))  # blocks path traversal
                 self._move_into_place(staging, dest, overwrite)
             finally:
                 if staging.exists():
                     _remove_tree(staging)
-        return entry
+        return {**entry, "skipped": skipped} if skipped else entry
 
     @staticmethod
     def _move_into_place(staging: Path, dest: Path, overwrite: bool) -> None:
@@ -405,6 +450,8 @@ class Vault:
                 _, _, sha, retired = self._fetch_checked(entry, Path(td))
             if retired:
                 result["used_retired_key"] = True
+            if entry.get("restore_skips_total"):
+                result["restore_skips_total"] = entry["restore_skips_total"]
             result.update(restore_ok=sha == entry["plaintext_sha256"], backup_seq=entry["seq"])
         except Exception as e:  # noqa: BLE001 - report any failure as a failed check
             result.update(restore_ok=False, error=str(e))
