@@ -645,6 +645,93 @@ def test_cli_prune(tmp_path, capsys):
     assert main(["--home", str(home), "log"]) == 0
 
 
+DAY = 86400
+
+
+def _aged_backups(tmp_path, monkeypatch, ages_days, now=1_800_000_000):
+    """Backups whose created_at is ``now - age`` days, oldest first."""
+    import cumulus_vault.vault as vmod
+    v = make(tmp_path)
+    src = tmp_path / "src.txt"
+    entries = []
+    for i, age in enumerate(ages_days):
+        monkeypatch.setattr(vmod.time, "time", lambda a=age: now - a * DAY)
+        src.write_text(f"version {i}")
+        entries.append(v.backup(src))
+    monkeypatch.undo()
+    return v, entries, now
+
+
+def test_prune_keep_within_drops_only_old(tmp_path, monkeypatch):
+    v, entries, now = _aged_backups(tmp_path, monkeypatch, [30, 10, 3, 1])
+    plan = v.prune(keep_within_days=7, now=now)
+    assert plan == {"keep": [entries[2]["seq"], entries[3]["seq"]],
+                    "prune": [entries[0]["seq"], entries[1]["seq"]], "applied": False}
+    plan = v.prune(keep_within_days=7, now=now, apply=True)
+    assert plan["applied"] and plan["retired_objects"] == [entries[0]["seq"], entries[1]["seq"]]
+    last = v.ledger.entries()[-1]
+    assert last["type"] == "prune" and last["keep_within_days"] == 7 and "keep_last" not in last
+    assert v.ledger.verify()[0]
+    assert (v.backend.pruned_dir / entries[0]["ref"]).exists()
+
+
+def test_prune_keep_within_always_keeps_newest(tmp_path, monkeypatch):
+    v, entries, now = _aged_backups(tmp_path, monkeypatch, [90, 60])
+    plan = v.prune(keep_within_days=1, now=now)
+    assert plan["keep"] == [entries[1]["seq"]] and plan["prune"] == [entries[0]["seq"]]
+
+
+def test_prune_keep_last_and_within_is_union(tmp_path, monkeypatch):
+    v, entries, now = _aged_backups(tmp_path, monkeypatch, [40, 30, 20, 2])
+    # keep_last=2 keeps the 20d and 2d ones; the 7d window adds nothing more
+    assert v.prune(2, keep_within_days=7, now=now)["prune"] == [entries[0]["seq"], entries[1]["seq"]]
+    # a 35d window also keeps the 30d one
+    assert v.prune(1, keep_within_days=35, now=now)["prune"] == [entries[0]["seq"]]
+    v.prune(1, keep_within_days=35, now=now, apply=True)
+    last = v.ledger.entries()[-1]
+    assert last["keep_last"] == 1 and last["keep_within_days"] == 35
+
+
+def test_prune_keep_within_keeps_entries_without_timestamp(tmp_path, monkeypatch):
+    v, entries, now = _aged_backups(tmp_path, monkeypatch, [50])
+    # a legacy backup entry written without created_at must not be dropped by the time rule
+    legacy = v.ledger.append({k: entries[0][k] for k in
+                              ("type", "label", "source", "backend", "ref", "plaintext_sha256",
+                               "encrypted_bytes", "encrypted_sha256")})
+    src = tmp_path / "src.txt"; src.write_text("new")
+    newest = v.backup(src)
+    plan = v.prune(keep_within_days=7, now=now)
+    assert legacy["seq"] in plan["keep"] and newest["seq"] in plan["keep"]
+    assert plan["prune"] == [entries[0]["seq"]]
+
+
+@pytest.mark.parametrize("bad", [0, -2, float("nan"), float("inf"), True, "7"])
+def test_prune_rejects_bad_keep_within(tmp_path, bad):
+    v, _ = _n_backups(tmp_path, 1)
+    with pytest.raises(ValueError):
+        v.prune(keep_within_days=bad, apply=True)
+
+
+def test_prune_requires_a_rule(tmp_path):
+    v, _ = _n_backups(tmp_path, 2)
+    with pytest.raises(ValueError, match="keep_last and/or keep_within_days"):
+        v.prune()
+
+
+def test_cli_prune_keep_within(tmp_path, capsys):
+    home = tmp_path / "home"
+    src = tmp_path / "f.txt"; src.write_text("x")
+    assert main(["--home", str(home), "init"]) == 0
+    for _ in range(2):
+        assert main(["--home", str(home), "backup", str(src)]) == 0
+    capsys.readouterr()
+    # both backups are seconds old: a 1-day window keeps everything
+    assert main(["--home", str(home), "prune", "--keep-within", "1", "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["prune"] == []
+    assert main(["--home", str(home), "prune"]) == 1
+    assert "--keep-last" in capsys.readouterr().err
+    assert main(["--home", str(home), "prune", "--keep-within", "-1"]) == 1
+
 # --- status -----------------------------------------------------------------
 def test_status_fresh_vault_is_healthy(tmp_path):
     v = make(tmp_path)

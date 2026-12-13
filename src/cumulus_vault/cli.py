@@ -56,8 +56,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="replace existing paths in dest (old copies kept in dest/.cvault-replaced-*)")
     v = sub.add_parser("verify", help="check the ledger and test-restore a backup")
     v.add_argument("--seq", type=int)
-    pr = sub.add_parser("prune", help="retention: drop all but the newest N backups (dry run unless --apply)")
-    pr.add_argument("--keep-last", type=int, required=True, metavar="N", help="number of newest backups to keep (>= 1)")
+    pr = sub.add_parser("prune", help="retention: drop backups outside --keep-last/--keep-within (dry run unless --apply)")
+    pr.add_argument("--keep-last", type=int, metavar="N", help="number of newest backups to keep (>= 1)")
+    pr.add_argument("--keep-within", type=float, metavar="DAYS",
+                    help="also keep every backup created in the last DAYS days (> 0)")
     pr.add_argument("--apply", action="store_true",
                     help="record the prune in the ledger and move local objects to store/pruned/")
     sub.add_parser("status", help="read-only health summary as JSON (exit 2 if anything needs attention)")
@@ -98,7 +100,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
             return 0 if res["ledger_ok"] and res.get("restore_ok") else 2
         elif args.cmd == "prune":
-            plan = vault.prune(args.keep_last, apply=args.apply)
+            if args.keep_last is None and args.keep_within is None:
+                raise ValueError("prune needs --keep-last N and/or --keep-within DAYS")
+            plan = vault.prune(args.keep_last, apply=args.apply, keep_within_days=args.keep_within)
             print(json.dumps(plan, indent=2))
             if plan["prune"] and not plan["applied"]:
                 print("dry run: nothing changed; re-run with --apply to prune", file=sys.stderr)
