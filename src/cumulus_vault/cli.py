@@ -92,6 +92,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "backup":
             e = vault.backup(Path(args.path), args.label)
             print(f"Backup #{e['seq']} stored on {e['backend']}: {e['ref']}")
+            if e.get("excluded_vault_files_total"):
+                print(f"note: vault keys/store left out of the backup: "
+                      f"{', '.join(map(repr, e['excluded_vault_files']))}", file=sys.stderr)
             if e.get("restore_skips_total"):
                 print(f"warning: {e['restore_skips_total']} link(s)/special file(s) will not be recreated on restore: "
                       f"{', '.join(map(repr, e['restore_skips']))}", file=sys.stderr)

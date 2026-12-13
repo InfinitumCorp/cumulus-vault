@@ -49,6 +49,19 @@ def _restore_filter(skipped: list[str]):
     return _filter
 
 
+def _file_id(st: os.stat_result) -> tuple[int, int]:
+    return st.st_dev, st.st_ino
+
+
+def _archive_name(source: Path) -> str:
+    """Top-level name of ``source`` inside the archive.
+
+    ``.`` has no name of its own and ``..`` would be rejected as path traversal on restore,
+    so both take the name of the directory they point to.
+    """
+    return source.resolve().name if source.name in ("", "..") else source.name
+
+
 def _remove_tree(path: Path) -> None:
     """Remove a staging directory this module created (never user data)."""
     shutil.rmtree(path, ignore_errors=True)
@@ -129,6 +142,30 @@ class Vault:
         return key
 
     # --- backup -----------------------------------------------------------
+    def _protected_ids(self) -> frozenset[tuple[int, int]]:
+        """Identities of the key files and local store, which must never go into a backup.
+
+        Matching by device/inode also catches hardlinks and the targets of symlinked keys.
+        """
+        paths = [
+            self.key_path,
+            *self.home.glob("vault.key.*.new"),  # left behind by an interrupted rotation
+            self.retired_dir,
+            *self.retired_dir.glob("*"),
+            self.home / "store",
+        ]
+        root = getattr(self.backend, "root", None)
+        if root is not None:
+            paths.append(root)
+        ids = set()
+        for path in paths:
+            for stat in (os.stat, os.lstat):
+                try:
+                    ids.add(_file_id(stat(path)))
+                except OSError:
+                    pass
+        return frozenset(ids)
+
     def backup(self, source: Path, label: str | None = None) -> dict:
         """Archive ``source``, encrypt it and store it. No plaintext copy is written to disk.
 
@@ -138,29 +175,40 @@ class Vault:
 
         A ``source`` that is itself a symlink is followed. Links and special files inside it that
         ``restore`` will refuse to recreate are listed in the entry's ``restore_skips``.
+
+        The vault's key files and local store are left out if ``source`` contains them (listed in
+        ``excluded_vault_files``); a ``source`` that is, or is inside, one of them is refused.
         """
         source = Path(source)
         key = self._key()
         if source.exists() and not (source.is_file() or source.is_dir()):
             raise ValueError(f"{source} is not a regular file or directory")
+        protected = self._protected_ids()
+        resolved = source.resolve()
+        for path in (resolved, *resolved.parents):
+            if path.exists() and _file_id(path.stat()) in protected:
+                raise ValueError(f"refusing to back up {source}: it is the vault's key or store")
         counter = crypto.ByteCounter()
+        counter.protected = protected
         self._write_tar(source, counter)
         with tempfile.TemporaryDirectory() as td:
             enc_path = Path(td) / "payload.cvault"
             try:
                 with open(enc_path, "wb") as dst:
                     writer = crypto.EncryptWriter(key, dst, counter.size)
+                    writer.protected = protected
                     self._write_tar(source, writer)
                     plain_sha = writer.finish()
             except crypto.SourceChangedError as e:
                 raise RuntimeError(f"{source} changed during backup ({e}); nothing was stored, try again") from e
             enc_sha = _sha256_file(enc_path)
             skips = writer.restore_skips
+            excluded = writer.excluded
             ref = self.backend.put(enc_path)
             size = enc_path.stat().st_size
         return self.ledger.append({
             "type": "backup",
-            "label": label or source.name,
+            "label": label or _archive_name(source),
             "source": str(source.resolve()),
             "backend": self.backend.name,
             "ref": ref,
@@ -169,21 +217,39 @@ class Vault:
             "encrypted_sha256": enc_sha,
             "created_at": int(time.time()),
             **({"restore_skips": skips[:_MAX_RECORDED_SKIPS], "restore_skips_total": len(skips)} if skips else {}),
+            **({"excluded_vault_files": excluded[:_MAX_RECORDED_SKIPS],
+                "excluded_vault_files_total": len(excluded)} if excluded else {}),
         })
 
     @staticmethod
     def _write_tar(source: Path, sink) -> None:
-        """Tar ``source`` into ``sink``, setting ``sink.restore_skips`` to what restore will leave out."""
-        sink.restore_skips = skips = []
-        check = _restore_filter(skips)
+        """Tar ``source`` into ``sink``, leaving out anything identified by ``sink.protected``.
 
-        def _note(member: tarfile.TarInfo) -> tarfile.TarInfo:
+        Sets ``sink.excluded`` to what was left out here and ``sink.restore_skips`` to what
+        restore will leave out.
+        """
+        sink.restore_skips = skips = []
+        sink.excluded = excluded = []
+        protected = getattr(sink, "protected", frozenset())
+        check = _restore_filter(skips)
+        name = _archive_name(source)
+        # tar.add stores a symlink as a link: follow a symlinked source, keeping its name.
+        root = source.resolve() if source.is_symlink() else source
+
+        def _note(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            rel = member.name[len(name):].lstrip("/")
+            try:
+                st = os.lstat(os.path.join(root, rel) if rel else root)
+            except OSError:
+                st = None
+            if st is not None and _file_id(st) in protected:
+                excluded.append(member.name)
+                return None  # not archived; a directory is not descended into
             check(member, os.path.abspath(os.sep + "cvault-restore-check"))
             return member  # still archived; only reported
 
         with tarfile.open(fileobj=sink, mode="w|") as tar:
-            # tar.add stores a symlink as a link: follow a symlinked source, keeping its name.
-            tar.add(source.resolve() if source.is_symlink() else source, arcname=source.name, filter=_note)
+            tar.add(root, arcname=name, filter=_note)
 
     # --- restore ----------------------------------------------------------
     def _pruned_seqs(self, entries: list[dict] | None = None) -> set[int]:
