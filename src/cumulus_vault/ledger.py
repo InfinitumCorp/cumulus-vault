@@ -23,7 +23,7 @@ GENESIS = "0" * 64
 
 
 class LedgerError(RuntimeError):
-    """The ledger file is in a state that must not be appended to."""
+    """The ledger file is damaged: it cannot be parsed, or must not be appended to."""
 
 
 def _digest(entry: dict) -> str:
@@ -60,9 +60,25 @@ class Ledger:
         return self.path.with_name(self.path.name + ".lock")
 
     def entries(self) -> list[dict]:
+        """Parsed entries, oldest first. Raises LedgerError unless every line is a JSON object."""
         if not self.path.exists():
             return []
-        return [json.loads(line) for line in self.path.read_text().splitlines() if line.strip()]
+        try:
+            lines = self.path.read_text().splitlines()
+        except UnicodeDecodeError as e:
+            raise LedgerError(f"{self.path}: not a text file ({e.reason} at byte {e.start})") from None
+        entries = []
+        for number, line in enumerate(lines, 1):
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except (ValueError, RecursionError):
+                raise LedgerError(f"{self.path}: line {number} is not valid JSON") from None
+            if not isinstance(entry, dict):
+                raise LedgerError(f"{self.path}: line {number} is not a ledger entry (expected a JSON object)")
+            entries.append(entry)
+        return entries
 
     def _check_tail(self) -> None:
         """Refuse to append after a torn write (crash mid-line); appending would fuse two records."""
@@ -98,7 +114,10 @@ class Ledger:
 
     def verify(self) -> tuple[bool, str]:
         prev = GENESIS
-        entries = self.entries()
+        try:
+            entries = self.entries()
+        except LedgerError as e:
+            return False, str(e)
         for i, e in enumerate(entries):
             if e.get("seq") != i:
                 return False, f"entry {i}: sequence mismatch"

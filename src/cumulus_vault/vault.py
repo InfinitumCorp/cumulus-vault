@@ -12,7 +12,7 @@ import warnings
 from pathlib import Path
 
 from . import anchor, crypto
-from .ledger import Ledger
+from .ledger import Ledger, LedgerError
 from .storage import Backend, StorageError
 
 
@@ -475,7 +475,7 @@ class Vault:
         try:
             entries = self.ledger.entries()
             ok, msg = self.ledger.verify()
-        except (ValueError, OSError) as e:  # unparseable line or unreadable file
+        except (LedgerError, OSError) as e:  # damaged or unreadable file
             entries, ok, msg = [], False, f"ledger unreadable: {e}"
             readable = False
         result["ledger"] = {"ok": ok, "detail": msg, "entries": len(entries)}

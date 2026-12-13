@@ -15,6 +15,7 @@ from pathlib import Path
 from . import crypto
 from .storage import make_backend
 from .anchor import anchor
+from .ledger import LedgerError
 from .vault import Vault
 
 
@@ -162,9 +163,11 @@ def _run(argv: list[str] | None) -> int:
             cp, proof = anchor(vault.ledger.entries(), vault.home / "anchors")
             print(f"Anchored {cp.name}; proof {proof} (run `ots upgrade` later, then `ots verify`)")
         elif args.cmd == "log":
-            for e in vault.ledger.entries():
-                print(json.dumps(e, sort_keys=True))
             ok, msg = vault.ledger.verify()
+            # a damaged file has no entries that can be shown; the warning names the bad line
+            with contextlib.suppress(LedgerError):
+                for e in vault.ledger.entries():
+                    print(json.dumps(e, sort_keys=True))
             if not ok:
                 print(f"warning: ledger check failed: {msg}", file=sys.stderr)
                 return 2
