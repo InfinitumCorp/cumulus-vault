@@ -31,6 +31,26 @@ def _digest(entry: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def is_int(value) -> bool:
+    """True for a real JSON integer (``true``/``false`` are not counted)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _field_problem(entry: dict) -> str | None:
+    """Name the first field whose type cvault cannot use, or None. Absent optional fields are fine."""
+    if not isinstance(entry.get("type"), str):
+        return "type"
+    pruned = entry.get("pruned", [])
+    if not isinstance(pruned, list) or not all(is_int(s) for s in pruned):
+        return "pruned"
+    size = entry.get("encrypted_bytes")
+    if size is not None and not (is_int(size) and size >= 0):
+        return "encrypted_bytes"
+    if entry.get("type") == "verify" and not isinstance(entry.get("result", {}), dict):
+        return "result"
+    return None
+
+
 @contextlib.contextmanager
 def _exclusive(lock_path: Path):
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -97,6 +117,8 @@ class Ledger:
         with _exclusive(self.lock_path):
             self._check_tail()
             entries = self.entries()
+            if entries and not isinstance(entries[-1].get("entry_hash"), str):
+                raise LedgerError(f"{self.path}: last entry has no usable hash; refusing to append")
             entry = dict(record)
             entry["seq"] = len(entries)
             entry["prev_hash"] = entries[-1]["entry_hash"] if entries else GENESIS
@@ -125,5 +147,8 @@ class Ledger:
                 return False, f"entry {i}: chain broken"
             if _digest(e) != e.get("entry_hash"):
                 return False, f"entry {i}: contents altered"
+            field = _field_problem(e)
+            if field:
+                return False, f"entry {i}: missing or invalid field {field!r}"
             prev = e["entry_hash"]
         return True, f"{len(entries)} entries verified"

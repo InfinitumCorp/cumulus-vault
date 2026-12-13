@@ -12,7 +12,7 @@ import warnings
 from pathlib import Path
 
 from . import anchor, crypto
-from .ledger import Ledger, LedgerError
+from .ledger import Ledger, LedgerError, is_int
 from .storage import Backend, StorageError
 
 
@@ -60,6 +60,11 @@ def _archive_name(source: Path) -> str:
     so both take the name of the directory they point to.
     """
     return source.resolve().name if source.name in ("", "..") else source.name
+
+
+def _is_pruned(entry: dict, pruned: set[int]) -> bool:
+    seq = entry.get("seq")
+    return is_int(seq) and seq in pruned
 
 
 def _remove_tree(path: Path) -> None:
@@ -254,27 +259,29 @@ class Vault:
     # --- restore ----------------------------------------------------------
     def _pruned_seqs(self, entries: list[dict] | None = None) -> set[int]:
         entries = self.ledger.entries() if entries is None else entries
-        return {s for e in entries if e.get("type") == "prune" for s in e.get("pruned", [])}
+        lists = [e.get("pruned") for e in entries if e.get("type") == "prune"]
+        # damaged values are ignored here (Ledger.verify reports them) so restores still work
+        return {s for found in lists if isinstance(found, list) for s in found if is_int(s)}
 
     def live_backups(self) -> list[dict]:
         """Backup entries that have not been pruned, oldest first."""
         entries = self.ledger.entries()
         pruned = self._pruned_seqs(entries)
-        return [e for e in entries if e["type"] == "backup" and e["seq"] not in pruned]
+        return [e for e in entries if e.get("type") == "backup" and not _is_pruned(e, pruned)]
 
     def _find(self, seq: int | None) -> dict:
         entries = self.ledger.entries()
-        backups = [e for e in entries if e["type"] == "backup"]
+        backups = [e for e in entries if e.get("type") == "backup"]
         pruned = self._pruned_seqs(entries)
         if seq is not None and seq in pruned:
             raise LookupError(f"backup {seq} was pruned")
-        backups = [e for e in backups if e["seq"] not in pruned]
+        backups = [e for e in backups if not _is_pruned(e, pruned)]
         if not backups:
             raise LookupError("no backups recorded")
         if seq is None:
             return backups[-1]
         for e in backups:
-            if e["seq"] == seq:
+            if e.get("seq") == seq:
                 return e
         raise LookupError(f"no backup with seq {seq}")
 
@@ -484,11 +491,11 @@ class Vault:
 
         pruned = self._pruned_seqs(entries)
         backups = [e for e in entries if e.get("type") == "backup"]
-        live = [e for e in backups if e.get("seq") not in pruned]
+        live = [e for e in backups if not _is_pruned(e, pruned)]
         result["backups"] = {
             "live": len(live),
-            "pruned": len([e for e in backups if e.get("seq") in pruned]),
-            "live_encrypted_bytes": sum(int(e.get("encrypted_bytes") or 0) for e in live),
+            "pruned": len(backups) - len(live),
+            "live_encrypted_bytes": sum(e["encrypted_bytes"] for e in live if is_int(e.get("encrypted_bytes"))),
             "latest": None,
         }
         if live:
@@ -500,7 +507,8 @@ class Vault:
         verifies = [e for e in entries if e.get("type") == "verify"]
         result["last_verify"] = None
         if verifies:
-            r = verifies[-1].get("result") or {}
+            r = verifies[-1].get("result")
+            r = r if isinstance(r, dict) else {}
             result["last_verify"] = {
                 "seq": verifies[-1].get("seq"),
                 "created_at": verifies[-1].get("created_at"),
