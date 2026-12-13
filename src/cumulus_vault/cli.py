@@ -15,7 +15,7 @@ from pathlib import Path
 from . import crypto
 from .storage import make_backend
 from .anchor import anchor
-from .ledger import LedgerError
+from .ledger import LedgerError, is_int
 from .vault import Vault
 
 
@@ -133,7 +133,13 @@ def _run(argv: list[str] | None) -> int:
                       f"{', '.join(map(repr, e['restore_skips']))}", file=sys.stderr)
         elif args.cmd == "restore":
             e = vault.restore(Path(args.dest), args.seq, overwrite=args.force)
-            print(f"Restored backup #{e['seq']} to {args.dest}")
+            if is_int(e.get("seq")):
+                print(f"Restored backup #{e['seq']} to {args.dest}")
+            else:
+                which = "the newest backup" if args.seq is None else f"backup #{args.seq}"
+                print(f"Restored {which} to {args.dest}")
+                print("warning: its ledger entry has a damaged seq; run `cvault verify` to check the ledger",
+                      file=sys.stderr)
             for name in e.get("skipped", []):
                 print(f"warning: not restored (unsafe link or special file): {name!r}", file=sys.stderr)
             for path in e.get("stale_staging", []):

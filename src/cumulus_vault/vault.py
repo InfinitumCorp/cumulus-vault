@@ -546,7 +546,8 @@ class Vault:
                 result["used_retired_key"] = True
             if entry.get("restore_skips_total"):
                 result["restore_skips_total"] = entry["restore_skips_total"]
-            result.update(restore_ok=sha == entry["plaintext_sha256"], backup_seq=entry["seq"])
+            backup_seq = entry.get("seq") if is_int(entry.get("seq")) else None
+            result.update(restore_ok=sha == entry["plaintext_sha256"], backup_seq=backup_seq)
         except Exception as e:  # noqa: BLE001 - report any failure as a failed check
             result.update(restore_ok=False, error=str(e))
         if record and ok_chain:

@@ -7,7 +7,7 @@ import json
 import pytest
 
 from cumulus_vault.cli import main
-from cumulus_vault.ledger import Ledger, LedgerError
+from cumulus_vault.ledger import GENESIS, Ledger, LedgerError, _digest
 
 BAD_RECORDS = {
     "no-type": {},
@@ -114,3 +114,50 @@ def test_restore_and_verify_say_which_field_is_missing(vault, tmp_path, capsys, 
     assert not (tmp_path / "out").exists()
     assert main(["--home", str(vault), "verify", "--seq", "1"]) == 2
     assert json.loads(capsys.readouterr().out)["error"] == expected
+
+
+def _rechain(path, entries):
+    """Write ``entries`` with a correct hash chain, keeping whatever ``seq`` each one carries."""
+    prev = GENESIS
+    for entry in entries:
+        entry["prev_hash"] = prev
+        entry["entry_hash"] = prev = _digest(entry)
+    path.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in entries))
+
+
+@pytest.mark.parametrize("seq", [True, 1.0], ids=["bool", "float"])
+def test_non_integer_seq_fails_the_check_and_blocks_prune(vault, tmp_path, capsys, seq):
+    # True == 1 and 1.0 == 1, so a plain comparison with the position accepts both
+    assert main(["--home", str(vault), "backup", str(tmp_path / "f")]) == 0
+    ledger = Ledger(vault / "ledger.jsonl")
+    entries = ledger.entries()
+    entries[1]["seq"] = seq
+    _rechain(ledger.path, entries)
+    before = ledger.path.read_bytes()
+    assert ledger.verify() == (False, "entry 1: sequence mismatch")
+    assert main(["--home", str(vault), "prune", "--keep-last", "1", "--apply"]) == 1
+    assert "refusing to prune" in capsys.readouterr().err
+    assert ledger.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("seq", ["absent", None, "x", [1]], ids=["absent", "null", "str", "list"])
+def test_default_restore_and_verify_work_with_a_damaged_seq(vault, tmp_path, capsys, seq):
+    ledger = vault / "ledger.jsonl"
+    entry = json.loads(ledger.read_text())
+    if seq == "absent":
+        del entry["seq"]
+    else:
+        entry["seq"] = seq
+    ledger.write_text(json.dumps(entry) + "\n")
+
+    dest = tmp_path / "out"
+    assert main(["--home", str(vault), "restore", str(dest)]) == 0
+    out = capsys.readouterr()
+    assert (dest / "f").read_text() == "payload"
+    assert "Restored the newest backup" in out.out
+    assert "damaged seq" in out.err and "cvault verify" in out.err
+
+    assert main(["--home", str(vault), "verify"]) == 2  # the ledger itself is still damaged
+    result = json.loads(capsys.readouterr().out)
+    assert result["ledger_ok"] is False and result["restore_ok"] is True
+    assert result["backup_seq"] is None and "error" not in result

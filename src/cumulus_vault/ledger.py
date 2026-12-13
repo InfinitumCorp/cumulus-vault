@@ -148,7 +148,8 @@ class Ledger:
         except LedgerError as e:
             return False, str(e)
         for i, e in enumerate(entries):
-            if e.get("seq") != i:
+            # True == 1 and 1.0 == 1, so the type is checked too
+            if not is_int(e.get("seq")) or e["seq"] != i:
                 return False, f"entry {i}: sequence mismatch"
             if e.get("prev_hash") != prev:
                 return False, f"entry {i}: chain broken"
