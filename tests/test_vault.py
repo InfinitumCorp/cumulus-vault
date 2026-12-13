@@ -896,3 +896,102 @@ def test_backup_missing_source_records_nothing(tmp_path):
     with pytest.raises(FileNotFoundError):
         v.backup(tmp_path / "nope")
     assert v.ledger.entries() == []
+
+
+@pytest.mark.parametrize("size", [0, 5, crypto.CHUNK, 3 * crypto.CHUNK + 7])
+def test_decrypt_reader_seek_and_read(size):
+    key = crypto.generate_key()
+    data = os.urandom(size)
+    enc = io.BytesIO()
+    crypto.encrypt_stream(key, io.BytesIO(data), enc)
+    enc.seek(0)
+    reader = crypto.DecryptReader(key, enc)
+    assert reader.read() == data
+    assert reader.read(10) == b""
+    # backward, forward, cross-chunk and past-the-end positions all match the plaintext
+    for pos, n in [(0, 3), (size // 2, crypto.CHUNK + 9), (1, 1), (max(0, size - 2), 10), (size + 5, 4)]:
+        assert reader.seek(pos) == pos
+        assert reader.read(n) == data[pos:pos + n]
+        assert reader.tell() == max(pos, min(pos + n, size))
+
+
+def test_decrypt_reader_rejects_wrong_key():
+    enc = io.BytesIO()
+    crypto.encrypt_stream(crypto.generate_key(), io.BytesIO(b"x" * 100), enc)
+    enc.seek(0)
+    with pytest.raises(crypto.DecryptionError):
+        crypto.DecryptReader(crypto.generate_key(), enc).read(1)
+
+
+def test_restore_and_verify_write_no_decrypted_tar(tmp_path, monkeypatch):
+    import tarfile
+    import tempfile
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    marker = b"TOP-SECRET-PLAINTEXT-MARKER"
+    src = tmp_path / "docs"
+    src.mkdir()
+    (src / "big.bin").write_bytes(marker * 100_000)  # several chunks
+    (src / "small.txt").write_text("after the big one")
+    v = make(tmp_path)
+    v.backup(src)
+
+    def scratch_files():
+        return {p.name: marker in p.read_bytes() for p in scratch.rglob("*") if p.is_file()}
+
+    seen = []
+    real_decrypt = crypto.decrypt_stream
+
+    def decrypt(*args):
+        sha = real_decrypt(*args)
+        seen.append(scratch_files())
+        return sha
+
+    real_extractall = tarfile.TarFile.extractall
+
+    def extractall(self, *args, **kwargs):
+        real_extractall(self, *args, **kwargs)
+        seen.append(scratch_files())
+
+    monkeypatch.setattr(crypto, "decrypt_stream", decrypt)
+    monkeypatch.setattr(tarfile.TarFile, "extractall", extractall)
+    assert v.verify()["restore_ok"]
+    out = tmp_path / "out"
+    v.restore(out)
+    assert seen == [{"fetched.cvault": False}] * 3
+    assert (out / "docs" / "big.bin").read_bytes() == marker * 100_000
+    assert (out / "docs" / "small.txt").read_text() == "after the big one"
+
+
+def test_restore_digest_mismatch_extracts_nothing(tmp_path, monkeypatch):
+    (tmp_path / "f").write_text("data")
+    v = make(tmp_path)
+    entry = v.backup(tmp_path / "f")
+    monkeypatch.setattr(v, "_find", lambda seq: {**entry, "plaintext_sha256": "0" * 64})
+    with pytest.raises(crypto.DecryptionError):
+        v.restore(tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "link"), reason="no hard links")
+@pytest.mark.parametrize("link_fails", [False, True])
+def test_restore_hardlinks_through_encrypted_stream(tmp_path, monkeypatch, link_fails):
+    # if the filesystem refuses to link, tarfile seeks back and re-reads the target's data
+    src = tmp_path / "docs"
+    src.mkdir()
+    data = os.urandom(2 * crypto.CHUNK + 11)
+    (src / "a.bin").write_bytes(data)
+    os.link(src / "a.bin", src / "b.bin")
+    (src / "c.bin").write_bytes(data[::-1])
+    v = make(tmp_path)
+    v.backup(src)
+    if link_fails:
+        def refuse(*args, **kwargs):
+            raise OSError("hard links not supported")
+
+        monkeypatch.setattr(os, "link", refuse)
+    v.restore(tmp_path / "out")
+    for name, want in [("a.bin", data), ("b.bin", data), ("c.bin", data[::-1])]:
+        assert (tmp_path / "out" / "docs" / name).read_bytes() == want

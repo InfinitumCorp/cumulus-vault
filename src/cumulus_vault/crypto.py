@@ -27,7 +27,7 @@ from __future__ import annotations
 import hashlib
 import os
 import struct
-from typing import BinaryIO
+from typing import BinaryIO, Iterator
 
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
@@ -82,7 +82,7 @@ def _normalize_master(key: bytes) -> bytes:
     A 32-byte key (vaults created before inf512) is expanded deterministically
     with HKDF-SHA-512 so that existing vaults gain 512-bit key material for new
     backups without regenerating their key file. Old CVAULT01 archives still
-    use the original 32 bytes directly (see _decrypt_stream_v1).
+    use the original 32 bytes directly (see _iter_v1).
     """
     if len(key) == 64:
         assert_xts_halves_differ(key)  # probability ~0; guards degenerate keys
@@ -129,7 +129,7 @@ class SourceChangedError(Exception):
 
 
 class ByteCounter:
-    """Write-only sink that only counts bytes (sizing pass for ``EncryptWriter``)."""
+    """Write-only sink that only counts bytes (sizing pass, or a discard target)."""
 
     def __init__(self) -> None:
         self.size = 0
@@ -192,7 +192,7 @@ def _open_chunk(master: bytes, i: int, n: int, env: bytes) -> bytes:
         raise _err(f"chunk {i}: authentication failed: wrong key or tampered data", e) from e
 
 
-def _decrypt_stream_v3(key: bytes, src: BinaryIO, dst: BinaryIO, head: bytes) -> str:
+def _iter_v3(key: bytes, src: BinaryIO, head: bytes) -> Iterator[bytes]:
     master = _normalize_master(key)
     rest = head[8:]
     if len(rest) != 8:
@@ -200,7 +200,6 @@ def _decrypt_stream_v3(key: bytes, src: BinaryIO, dst: BinaryIO, head: bytes) ->
     n, _reserved = struct.unpack(">II", rest)
     if n < 1:
         raise _err("bad chunk count")
-    h = hashlib.sha256()
     for i in range(n):
         hdr = src.read(4)
         if len(hdr) < 4:
@@ -209,12 +208,9 @@ def _decrypt_stream_v3(key: bytes, src: BinaryIO, dst: BinaryIO, head: bytes) ->
         env = src.read(env_len)
         if len(env) != env_len:
             raise _err("archive truncated")
-        pt = _open_chunk(master, i, n, env)
-        h.update(pt)
-        dst.write(pt)
+        yield _open_chunk(master, i, n, env)
     if src.read(1):
         raise _err("trailing data after final chunk")
-    return h.hexdigest()
 
 
 # --- legacy v1 (ChaCha20-Poly1305, cvault <= 0.2.0) ----------------------------
@@ -222,7 +218,7 @@ def _nonce(base: bytes, i: int) -> bytes:
     return base + struct.pack(">I", i)
 
 
-def _decrypt_stream_v1(key: bytes, src: BinaryIO, dst: BinaryIO, head: bytes) -> str:
+def _iter_v1(key: bytes, src: BinaryIO, head: bytes) -> Iterator[bytes]:
     if len(key) != 32:
         raise _err("legacy CVAULT01 archives require the original 32-byte key")
     aead = ChaCha20Poly1305(key)
@@ -236,7 +232,6 @@ def _decrypt_stream_v1(key: bytes, src: BinaryIO, dst: BinaryIO, head: bytes) ->
     base = src.read(8)
     if len(base) < 8:
         raise _err("archive truncated")
-    h = hashlib.sha256()
     i = 0
     while True:
         hdr = src.read(4)
@@ -251,11 +246,10 @@ def _decrypt_stream_v1(key: bytes, src: BinaryIO, dst: BinaryIO, head: bytes) ->
             pt = aead.decrypt(_nonce(base, i), ct, b"final" if final else b"")
         except Exception as e:  # InvalidTag
             raise _err("authentication failed: wrong key or tampered data", e) from e
-        h.update(pt)
-        dst.write(pt)
+        yield pt
         i += 1
         if final:
-            return h.hexdigest()
+            return
 
 
 def _at_eof(f: BinaryIO) -> bool:
@@ -286,11 +280,85 @@ def read_salt(src: BinaryIO) -> bytes:
     raise _err("not a Cumulus Vault archive")
 
 
-def decrypt_stream(key: bytes, src: BinaryIO, dst: BinaryIO) -> str:
-    """Decrypt src into dst. Returns sha256 hex digest of the plaintext."""
+def iter_plaintext(key: bytes, src: BinaryIO) -> Iterator[bytes]:
+    """Yield the plaintext of an archive chunk by chunk, each authenticated before release.
+
+    Truncation and trailing data are only detected at the end of the archive, so consume the
+    whole iterator before trusting the result.
+    """
     head = src.read(16)
     if head[:8] == MAGIC_V3:
-        return _decrypt_stream_v3(key, src, dst, head)
-    if head[:8] == MAGIC_V1:
-        return _decrypt_stream_v1(key, src, dst, head)
-    raise _err("not a Cumulus Vault archive")
+        yield from _iter_v3(key, src, head)
+    elif head[:8] == MAGIC_V1:
+        yield from _iter_v1(key, src, head)
+    else:
+        raise _err("not a Cumulus Vault archive")
+
+
+def decrypt_stream(key: bytes, src: BinaryIO, dst: BinaryIO) -> str:
+    """Decrypt src into dst. Returns sha256 hex digest of the plaintext."""
+    h = hashlib.sha256()
+    for pt in iter_plaintext(key, src):
+        h.update(pt)
+        dst.write(pt)
+    return h.hexdigest()
+
+
+class DecryptReader:
+    """Read-only, seekable file object over the plaintext of an archive (nothing on disk).
+
+    About one chunk is held in memory. Seeking forward decrypts and discards; seeking back
+    past the buffered chunk restarts from the beginning of the archive, so ``src`` must be
+    seekable. Run ``decrypt_stream`` first when the whole archive must be checked before use.
+    """
+
+    def __init__(self, key: bytes, src: BinaryIO):
+        self._key = key
+        self._src = src
+        self._start = src.tell()
+        self._pos = 0
+        self._rewind()
+
+    def _rewind(self) -> None:
+        self._src.seek(self._start)
+        self._chunks = iter_plaintext(self._key, self._src)
+        self._buf = b""
+        self._buf_at = 0  # plaintext offset of _buf[0]
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_CUR:
+            offset += self._pos
+        elif whence != os.SEEK_SET:
+            raise OSError("cannot seek relative to the end of an encrypted stream")
+        if offset < 0:
+            raise OSError("negative seek position")
+        self._pos = offset
+        return offset
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos < self._buf_at:
+            self._rewind()
+        out = bytearray()
+        while size < 0 or len(out) < size:
+            start = self._pos - self._buf_at
+            if start >= len(self._buf):
+                chunk = next(self._chunks, None)
+                if chunk is None:
+                    break
+                self._buf_at += len(self._buf)
+                self._buf = chunk
+                continue
+            end = len(self._buf) if size < 0 else start + size - len(out)
+            piece = self._buf[start:end]
+            out += piece
+            self._pos += len(piece)
+        return bytes(out)

@@ -21,9 +21,11 @@ upstream commit `6d7b7751354059ee594cf3635e9cdf07780da371`); the Python port liv
 
 - **Backup** writes no plaintext copy: the tar stream goes straight into the encryptor
   (`crypto.EncryptWriter`), and only ciphertext reaches the temporary directory.
-- **Restore and verify** still write the decrypted tar to a temporary directory, which is
-  removed afterwards (not securely wiped). Point `TMPDIR` at an encrypted or in-memory
-  filesystem if that matters.
+- **Verify** decrypts into a discard sink, one chunk at a time, only to check the digest.
+- **Restore** does the same full check first, then decrypts again while extracting
+  (`crypto.DecryptReader`). No decrypted tar is written; the only plaintext on disk is the
+  restored files, staged inside the destination directory. A failed or interrupted restore
+  removes the staging folder (not securely wiped); a killed process can leave it behind.
 
 ## Key handling
 
