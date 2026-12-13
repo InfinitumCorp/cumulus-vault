@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -70,6 +71,40 @@ def _write_atomic(path: Path, data: bytes) -> None:
             os.unlink(tmp)
 
 
+def _checkpoint_content(seq: int, head: str) -> bytes:
+    return (json.dumps({"seq": seq, "ledger_head": head}, sort_keys=True) + "\n").encode()
+
+
+def mismatches(ledger_entries: list[dict], out_dir: Path) -> list[str]:
+    """Names of checkpoint and proof files in ``out_dir`` that disagree with the ledger.
+
+    Offline and read-only. This catches a ledger rewritten or truncated after it was anchored
+    (even if its new hash chain is consistent) and damaged anchor files. It does not validate
+    the Bitcoin attestation itself; use the `ots` client for that.
+    """
+    bad = []
+    for path in sorted(Path(out_dir).glob("checkpoint-*.json*")):
+        m = re.fullmatch(r"checkpoint-(\d+)\.json(\.ots)?", path.name)
+        if not m:
+            continue
+        seq = int(m[1])
+        if seq >= len(ledger_entries):
+            bad.append(path.name)
+            continue
+        expected = _checkpoint_content(seq, ledger_entries[seq].get("entry_hash"))
+        if m[2]:
+            expected = HEADER + OP_SHA256 + hashlib.sha256(expected).digest()
+        try:
+            with open(path, "rb") as f:
+                # a proof continues with calendar data; a checkpoint must match exactly
+                found = f.read(len(expected) if m[2] else len(expected) + 1)
+        except OSError:
+            found = None
+        if found != expected:
+            bad.append(path.name)
+    return bad
+
+
 def anchor(ledger_entries: list[dict], out_dir: Path, calendars=CALENDARS) -> tuple[Path, Path]:
     if not ledger_entries:
         raise LookupError("ledger is empty; nothing to anchor")
@@ -77,7 +112,7 @@ def anchor(ledger_entries: list[dict], out_dir: Path, calendars=CALENDARS) -> tu
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = out_dir / f"checkpoint-{head['seq']:06d}.json"
-    content = (json.dumps({"seq": head["seq"], "ledger_head": head["entry_hash"]}, sort_keys=True) + "\n").encode()
+    content = _checkpoint_content(head["seq"], head["entry_hash"])
     digest = hashlib.sha256(content).digest()
     proof = checkpoint.with_suffix(checkpoint.suffix + ".ots")
     if proof.exists():
