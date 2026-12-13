@@ -60,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--keep-last", type=int, required=True, metavar="N", help="number of newest backups to keep (>= 1)")
     pr.add_argument("--apply", action="store_true",
                     help="record the prune in the ledger and move local objects to store/pruned/")
+    sub.add_parser("status", help="read-only health summary as JSON (exit 2 if anything needs attention)")
     sub.add_parser("log", help="show the backup ledger (exit 2 if its hash chain fails to verify)")
     sub.add_parser("anchor", help="timestamp the ledger head in Bitcoin (OpenTimestamps)")
     args = p.parse_args(argv)
@@ -101,6 +102,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(plan, indent=2))
             if plan["prune"] and not plan["applied"]:
                 print("dry run: nothing changed; re-run with --apply to prune", file=sys.stderr)
+        elif args.cmd == "status":
+            st = vault.status()
+            print(json.dumps(st, indent=2))
+            for problem in st["problems"]:
+                print(f"warning: {problem}", file=sys.stderr)
+            return 0 if st["healthy"] else 2
         elif args.cmd == "anchor":
             ok, msg = vault.ledger.verify()
             if not ok:

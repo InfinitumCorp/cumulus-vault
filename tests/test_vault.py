@@ -643,3 +643,84 @@ def test_cli_prune(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["applied"] is True
     assert main(["--home", str(home), "prune", "--keep-last", "0"]) == 1
     assert main(["--home", str(home), "log"]) == 0
+
+
+# --- status -----------------------------------------------------------------
+def test_status_fresh_vault_is_healthy(tmp_path):
+    v = make(tmp_path)
+    st = v.status()
+    assert st["healthy"] and st["problems"] == []
+    assert st["key"] == {"present": True, "format": "inf512-v1", "mode": "0o600", "retired": 0}
+    assert st["ledger"]["ok"] and st["ledger"]["entries"] == 0
+    assert st["backups"]["live"] == 0 and st["backups"]["latest"] is None
+    assert st["last_verify"] is None and st["anchors"] == 0
+
+
+def test_status_counts_backups_prune_and_verify(tmp_path):
+    v = make(tmp_path)
+    src = tmp_path / "f.txt"
+    for i in range(3):
+        src.write_text(f"v{i}")
+        v.backup(src, label=f"b{i}")
+    v.prune(1, apply=True)
+    v.verify()
+    st = v.status()
+    assert st["healthy"]
+    assert st["backups"]["live"] == 1 and st["backups"]["pruned"] == 2
+    assert st["backups"]["latest"]["seq"] == 2 and st["backups"]["latest"]["label"] == "b2"
+    assert st["backups"]["live_encrypted_bytes"] == st["backups"]["latest"]["encrypted_bytes"] > 0
+    assert st["last_verify"]["restore_ok"] is True and st["last_verify"]["backup_seq"] == 2
+
+
+def test_status_does_not_modify_the_vault(tmp_path):
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("x")
+    v.backup(tmp_path / "f")
+    before = v.ledger.path.read_bytes()
+    v.status()
+    assert v.ledger.path.read_bytes() == before
+
+
+def test_status_reports_missing_key_and_loose_permissions(tmp_path):
+    v = Vault(tmp_path / "home", LocalBackend(tmp_path / "home" / "store"))
+    st = v.status()
+    assert not st["healthy"] and st["key"]["present"] is False
+    assert any("no vault key" in p for p in st["problems"])
+    v.init()
+    if os.name == "posix":
+        os.chmod(v.key_path, 0o644)
+        st = v.status()
+        assert not st["healthy"] and any("group/others" in p for p in st["problems"])
+
+
+def test_status_reports_tampered_or_corrupt_ledger(tmp_path):
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("x")
+    v.backup(tmp_path / "f", label="a")
+    lines = v.ledger.path.read_text().splitlines()
+    v.ledger.path.write_text(lines[0].replace('"a"', '"evil"') + "\n")
+    st = v.status()
+    assert not st["healthy"] and st["ledger"]["ok"] is False
+    v.ledger.path.write_text("{not json\n")
+    st = v.status()
+    assert not st["healthy"] and "unreadable" in st["ledger"]["detail"]
+
+
+def test_status_flags_failed_last_verify(tmp_path):
+    v = make(tmp_path)
+    (tmp_path / "f").write_text("x")
+    e = v.backup(tmp_path / "f")
+    (tmp_path / "home" / "store" / e["ref"]).write_bytes(b"garbage")
+    assert v.verify()["restore_ok"] is False
+    st = v.status()
+    assert not st["healthy"] and st["last_verify"]["restore_ok"] is False
+
+
+def test_cli_status_exit_codes(tmp_path, capsys):
+    args = ["--home", str(tmp_path / "h")]
+    assert main([*args, "status"]) == 2  # no key yet
+    assert main([*args, "init"]) == 0
+    capsys.readouterr()
+    assert main([*args, "status"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["healthy"] is True and out["backend"] == "local"

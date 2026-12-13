@@ -267,6 +267,71 @@ class Vault:
         for n in names:
             os.replace(staging / n, dest / n)
 
+    # --- status -------------------------------------------------------------
+    def status(self) -> dict:
+        """Read-only health summary of the vault. Never reads key material or contacts the backend.
+
+        ``problems`` lists anything that needs attention: a missing key, a key file other users
+        can access, a ledger that fails its hash-chain check (or cannot be parsed), or a most
+        recent verification that failed. An empty list means healthy.
+        """
+        problems: list[str] = []
+        key: dict = {"present": self.key_path.exists()}
+        if key["present"]:
+            st = self.key_path.stat()
+            key["format"] = {64: "inf512-v1", 32: "legacy-256"}.get(st.st_size, f"unexpected ({st.st_size} bytes)")
+            key["mode"] = oct(st.st_mode & 0o777)
+            if st.st_size not in (32, 64):
+                problems.append(f"key file is {st.st_size} bytes; expected 32 or 64")
+            if os.name == "posix" and st.st_mode & 0o077:
+                problems.append(f"key file {self.key_path} is accessible by group/others ({key['mode']}); run chmod 600")
+        else:
+            problems.append("no vault key (run `cvault init` or `cvault master-env`)")
+        key["retired"] = len(list(self.retired_dir.glob("*.key"))) if self.retired_dir.is_dir() else 0
+
+        result: dict = {"home": str(self.home), "backend": self.backend.name, "key": key}
+        try:
+            entries = self.ledger.entries()
+            ok, msg = self.ledger.verify()
+        except (ValueError, OSError) as e:  # unparseable line or unreadable file
+            entries, ok, msg = [], False, f"ledger unreadable: {e}"
+        result["ledger"] = {"ok": ok, "detail": msg, "entries": len(entries)}
+        if not ok:
+            problems.append(f"ledger check failed: {msg}")
+
+        pruned = self._pruned_seqs(entries)
+        backups = [e for e in entries if e.get("type") == "backup"]
+        live = [e for e in backups if e.get("seq") not in pruned]
+        result["backups"] = {
+            "live": len(live),
+            "pruned": len([e for e in backups if e.get("seq") in pruned]),
+            "live_encrypted_bytes": sum(int(e.get("encrypted_bytes") or 0) for e in live),
+            "latest": None,
+        }
+        if live:
+            last = live[-1]
+            result["backups"]["latest"] = {
+                k: last.get(k) for k in ("seq", "label", "backend", "created_at", "encrypted_bytes")
+            }
+
+        verifies = [e for e in entries if e.get("type") == "verify"]
+        result["last_verify"] = None
+        if verifies:
+            r = verifies[-1].get("result") or {}
+            result["last_verify"] = {
+                "seq": verifies[-1].get("seq"),
+                "created_at": verifies[-1].get("created_at"),
+                "backup_seq": r.get("backup_seq"),
+                "restore_ok": bool(r.get("restore_ok")),
+            }
+            if not r.get("restore_ok"):
+                problems.append(f"last verification (ledger entry {verifies[-1].get('seq')}) failed")
+        anchors = self.home / "anchors"
+        result["anchors"] = len(list(anchors.glob("*.ots"))) if anchors.is_dir() else 0
+        result["problems"] = problems
+        result["healthy"] = not problems
+        return result
+
     # --- verification -----------------------------------------------------
     def verify(self, seq: int | None = None, record: bool = True) -> dict:
         ok_chain, msg = self.ledger.verify()
