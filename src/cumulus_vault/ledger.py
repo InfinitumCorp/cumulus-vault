@@ -36,8 +36,13 @@ def is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def unusable_field(entry: dict, names: tuple[str, ...]) -> str | None:
+    """Return the first of ``names`` that is not a non-empty string in ``entry``, or None."""
+    return next((n for n in names if not (isinstance(entry.get(n), str) and entry[n])), None)
+
+
 def _field_problem(entry: dict) -> str | None:
-    """Name the first field whose type cvault cannot use, or None. Absent optional fields are fine."""
+    """Name the first field cvault cannot use, or None. Absent optional fields are fine."""
     if not isinstance(entry.get("type"), str):
         return "type"
     pruned = entry.get("pruned", [])
@@ -48,6 +53,8 @@ def _field_problem(entry: dict) -> str | None:
         return "encrypted_bytes"
     if entry.get("type") == "verify" and not isinstance(entry.get("result", {}), dict):
         return "result"
+    if entry["type"] == "backup":
+        return unusable_field(entry, ("backend", "ref", "plaintext_sha256"))
     return None
 
 

@@ -12,7 +12,7 @@ import warnings
 from pathlib import Path
 
 from . import anchor, crypto
-from .ledger import Ledger, LedgerError, is_int
+from .ledger import Ledger, LedgerError, is_int, unusable_field
 from .storage import Backend, StorageError
 
 
@@ -371,6 +371,10 @@ class Vault:
         Returns the ciphertext path, the key that opens it, the plaintext digest and whether
         that key is a retired one.
         """
+        # "backend" is not needed to read a backup, so its absence does not block a restore
+        field = unusable_field(entry, ("ref", "plaintext_sha256"))
+        if field:
+            raise LedgerError(f"backup {entry.get('seq')}: ledger entry has a missing or invalid field {field!r}")
         enc = td / "fetched.cvault"
         self.backend.get(entry["ref"], enc, max_bytes=entry.get("encrypted_bytes"))
         self._check_ciphertext(entry, enc)

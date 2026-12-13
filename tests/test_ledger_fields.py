@@ -81,3 +81,36 @@ def test_append_is_refused_without_a_usable_head_hash(tmp_path, head):
     with pytest.raises(LedgerError):
         Ledger(path).append({"type": "verify"})
     assert path.read_text() == json.dumps(record) + "\n"
+
+
+GOOD_FIELDS = {"backend": "local", "ref": "0" * 64, "plaintext_sha256": "0" * 64}
+UNUSABLE = [("absent", None), ("number", 5), ("empty", "")]
+
+
+@pytest.mark.parametrize("field", list(GOOD_FIELDS))
+@pytest.mark.parametrize("value", [v for _, v in UNUSABLE], ids=[n for n, _ in UNUSABLE])
+def test_incomplete_backup_entry_is_reported_and_blocks_prune(vault, capsys, field, value):
+    record = {"type": "backup", **GOOD_FIELDS, field: value}
+    if value is None:
+        del record[field]
+    Ledger(vault / "ledger.jsonl").append(record)
+    before = (vault / "ledger.jsonl").read_bytes()
+    assert Ledger(vault / "ledger.jsonl").verify() == (False, f"entry 1: missing or invalid field {field!r}")
+    assert main(["--home", str(vault), "status"]) == 2
+    # the incomplete entry is the newest: pruning to it would drop the only good backup
+    assert main(["--home", str(vault), "prune", "--keep-last", "1", "--apply"]) == 1
+    assert "refusing to prune" in capsys.readouterr().err
+    assert (vault / "ledger.jsonl").read_bytes() == before
+
+
+@pytest.mark.parametrize("field", ["ref", "plaintext_sha256"])
+def test_restore_and_verify_say_which_field_is_missing(vault, tmp_path, capsys, field):
+    record = {"type": "backup", **GOOD_FIELDS}
+    del record[field]
+    Ledger(vault / "ledger.jsonl").append(record)
+    expected = f"backup 1: ledger entry has a missing or invalid field {field!r}"
+    assert main(["--home", str(vault), "restore", str(tmp_path / "out")]) == 1
+    assert expected in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+    assert main(["--home", str(vault), "verify", "--seq", "1"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == expected
