@@ -11,7 +11,7 @@ Cumulus Vault is an open-source command-line tool from Infinitum Corporation®. 
 - **Tamper-evident ledger.** An append-only, SHA-256 hash-chained log of every backup and verification.
 - **Restore drills.** `cvault verify` re-downloads, decrypts and checks a backup against its recorded digest, then logs the result.
 - **Health check.** `cvault status` prints a read-only JSON summary: key format and file permissions, ledger chain check, live/pruned backup counts, the latest backup, the last verification result and the anchor count. It never reads key material or contacts the backend, and it exits 2 if anything needs attention, so it fits cron or monitoring.
-- **Retention.** `cvault prune --keep-last N` drops older backups. The prune is written to the hash-chained ledger, so it is tamper-evident. Pruned backups are skipped by restore and verify. Local objects are moved to `store/pruned/`, never deleted. Filecoin deals are left to expire on their own.
+- **Retention.** `cvault prune --keep-last N` and/or `--keep-within DAYS` drops older backups. A backup survives if either rule keeps it; the newest backup, and any backup without a timestamp, is always kept. The prune is written to the hash-chained ledger, so it is tamper-evident. Pruned backups are skipped by restore and verify. Local objects are moved to `store/pruned/`, never deleted. Filecoin deals are left to expire on their own.
 - **Bitcoin anchoring.** `cvault anchor` timestamps the ledger head with OpenTimestamps, so anyone can check with the standard `ots` client that the backup history was not rewritten later.
 - **Safe restore.** Extraction blocks path traversal and special files, runs in a staging folder and only moves files into place once it fully succeeds. Restore refuses to overwrite existing paths; `--force` replaces them and keeps the old copies in `.cvault-replaced-*/`.
 
@@ -28,6 +28,7 @@ cvault log
 cvault status                         # read-only health summary (JSON); exit 2 if anything needs attention
 cvault prune --keep-last 7            # dry run: show which backups would be dropped
 cvault prune --keep-last 7 --apply    # record the prune in the ledger; local objects move to store/pruned/
+cvault prune --keep-last 3 --keep-within 30 --apply   # keep the newest 3 plus everything from the last 30 days
 cvault anchor                    # Bitcoin timestamp of the ledger head (OpenTimestamps)
 ```
 

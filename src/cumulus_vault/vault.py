@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import shutil
 import tarfile
@@ -155,8 +156,20 @@ class Vault:
         raise LookupError(f"no backup with seq {seq}")
 
     # --- retention --------------------------------------------------------
-    def prune(self, keep_last: int, apply: bool = False) -> dict:
-        """Drop all but the newest ``keep_last`` live backups.
+    def prune(
+        self,
+        keep_last: int | None = None,
+        apply: bool = False,
+        *,
+        keep_within_days: float | None = None,
+        now: float | None = None,
+    ) -> dict:
+        """Retention: drop live backups outside the policy.
+
+        A backup is kept if it is one of the newest ``keep_last`` backups, OR it was created
+        within the last ``keep_within_days`` days (relative to ``now``, default: current time).
+        At least one rule must be given. The newest backup is always kept, and so is any backup
+        without a usable ``created_at`` timestamp (it is never dropped by guesswork).
 
         Dry run by default: returns the plan without changing anything. With ``apply`` the
         decision is first appended to the hash-chained ledger as a ``prune`` entry (so it is
@@ -164,13 +177,40 @@ class Vault:
         kept backup still references is retired. LocalBackend moves objects to
         ``store/pruned/``; nothing is deleted. Refuses to run on a ledger that fails to verify.
         """
-        if not isinstance(keep_last, int) or isinstance(keep_last, bool) or keep_last < 1:
+        if keep_last is None and keep_within_days is None:
+            raise ValueError("give keep_last and/or keep_within_days")
+        if keep_last is not None and (
+            not isinstance(keep_last, int) or isinstance(keep_last, bool) or keep_last < 1
+        ):
             raise ValueError("keep_last must be an integer >= 1 (the newest backup is always kept)")
+        if keep_within_days is not None and (
+            not isinstance(keep_within_days, (int, float))
+            or isinstance(keep_within_days, bool)
+            or not math.isfinite(keep_within_days)
+            or keep_within_days <= 0
+        ):
+            raise ValueError("keep_within_days must be a finite number > 0")
         ok, msg = self.ledger.verify()
         if not ok:
             raise RuntimeError(f"ledger check failed: {msg}; refusing to prune")
         live = self.live_backups()
-        drop, keep = live[:-keep_last], live[-keep_last:]
+        n_keep = max(1, keep_last or 0)
+        cutoff = None
+        if keep_within_days is not None:
+            cutoff = (time.time() if now is None else now) - keep_within_days * 86400
+
+        def _kept(i: int, e: dict) -> bool:
+            if i >= len(live) - n_keep:
+                return True
+            if cutoff is None:
+                return False
+            ts = e.get("created_at")
+            if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+                return True  # no trustworthy timestamp: never drop it on a time rule
+            return ts >= cutoff
+
+        keep = [e for i, e in enumerate(live) if _kept(i, e)]
+        drop = [e for i, e in enumerate(live) if not _kept(i, e)]
         plan = {
             "keep": [e["seq"] for e in keep],
             "prune": [e["seq"] for e in drop],
@@ -181,7 +221,8 @@ class Vault:
         self.ledger.append({
             "type": "prune",
             "pruned": plan["prune"],
-            "keep_last": keep_last,
+            **({"keep_last": keep_last} if keep_last is not None else {}),
+            **({"keep_within_days": keep_within_days} if keep_within_days is not None else {}),
             "created_at": int(time.time()),
         })
         still_used = {(e["backend"], e["ref"]) for e in keep}
