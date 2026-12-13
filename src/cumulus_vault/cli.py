@@ -52,9 +52,11 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("restore", help="restore a backup")
     r.add_argument("dest")
     r.add_argument("--seq", type=int)
+    r.add_argument("--force", action="store_true",
+                   help="replace existing paths in dest (old copies kept in dest/.cvault-replaced-*)")
     v = sub.add_parser("verify", help="check the ledger and test-restore a backup")
     v.add_argument("--seq", type=int)
-    sub.add_parser("log", help="show the backup ledger")
+    sub.add_parser("log", help="show the backup ledger (exit 2 if its hash chain fails to verify)")
     sub.add_parser("anchor", help="timestamp the ledger head in Bitcoin (OpenTimestamps)")
     args = p.parse_args(argv)
 
@@ -84,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
             e = vault.backup(Path(args.path), args.label)
             print(f"Backup #{e['seq']} stored on {e['backend']}: {e['ref']}")
         elif args.cmd == "restore":
-            e = vault.restore(Path(args.dest), args.seq)
+            e = vault.restore(Path(args.dest), args.seq, overwrite=args.force)
             print(f"Restored backup #{e['seq']} to {args.dest}")
         elif args.cmd == "verify":
             res = vault.verify(args.seq)
@@ -99,6 +101,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "log":
             for e in vault.ledger.entries():
                 print(json.dumps(e, sort_keys=True))
+            ok, msg = vault.ledger.verify()
+            if not ok:
+                print(f"warning: ledger check failed: {msg}", file=sys.stderr)
+                return 2
     except Exception as e:  # noqa: BLE001
         print(f"error: {e}", file=sys.stderr)
         return 1
