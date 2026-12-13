@@ -7,6 +7,7 @@ Cumulus Vault is an open-source command-line tool from Infinitum Corporation®. 
 ## Features
 
 - **Client-side encryption (inf512-v1).** 512-bit key material: a 64-byte master key, AES-256-XTS + HMAC-SHA-512 per 1 MiB chunk (AES-256-GCM for short final chunks), HKDF-SHA-512 subkeys. Truncated or altered archives are rejected. Legacy ChaCha20-Poly1305 archives remain readable. See [SECURITY-ENCRYPTION.md](SECURITY-ENCRYPTION.md).
+- **No plaintext temp files.** On backup the tar stream is encrypted chunk by chunk as it is produced. The source is read twice (once to size the archive, once to encrypt), and the backup fails without storing anything if a size change between the two alters the chunk count. Verify and restore check the whole archive in memory, one chunk at a time; restore then decrypts on the fly while extracting.
 - **Filecoin storage.** The Lighthouse onramp stores data on Filecoin; a local content-addressed backend works offline and for tests.
 - **Tamper-evident ledger.** An append-only, SHA-256 hash-chained log of every backup and verification.
 - **Restore drills.** `cvault verify` re-downloads, decrypts and checks a backup against its recorded digest, then logs the result.

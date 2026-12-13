@@ -105,14 +105,25 @@ class Vault:
 
     # --- backup -----------------------------------------------------------
     def backup(self, source: Path, label: str | None = None) -> dict:
+        """Archive ``source``, encrypt it and store it. No plaintext copy is written to disk.
+
+        The tar stream is produced twice: once only to measure it (the archive header needs the
+        chunk count) and once straight into the encryptor. If the source changes size enough
+        between the passes to alter that count, the backup fails and nothing is recorded.
+        """
         source = Path(source)
+        key = self._key()
+        counter = crypto.ByteCounter()
+        self._write_tar(source, counter)
         with tempfile.TemporaryDirectory() as td:
-            tar_path = Path(td) / "payload.tar"
-            with tarfile.open(tar_path, "w") as tar:
-                tar.add(source, arcname=source.name)
             enc_path = Path(td) / "payload.cvault"
-            with open(tar_path, "rb") as src, open(enc_path, "wb") as dst:
-                plain_sha = crypto.encrypt_stream(self._key(), src, dst)
+            try:
+                with open(enc_path, "wb") as dst:
+                    writer = crypto.EncryptWriter(key, dst, counter.size)
+                    self._write_tar(source, writer)
+                    plain_sha = writer.finish()
+            except crypto.SourceChangedError as e:
+                raise RuntimeError(f"{source} changed during backup ({e}); nothing was stored, try again") from e
             enc_sha = _sha256_file(enc_path)
             ref = self.backend.put(enc_path)
             size = enc_path.stat().st_size
@@ -127,6 +138,11 @@ class Vault:
             "encrypted_sha256": enc_sha,
             "created_at": int(time.time()),
         })
+
+    @staticmethod
+    def _write_tar(source: Path, sink) -> None:
+        with tarfile.open(fileobj=sink, mode="w|") as tar:
+            tar.add(source, arcname=source.name)
 
     # --- restore ----------------------------------------------------------
     def _pruned_seqs(self, entries: list[dict] | None = None) -> set[int]:
@@ -235,17 +251,21 @@ class Vault:
         plan.update(applied=True, retired_objects=retired)
         return plan
 
-    def _fetch_plain(self, entry: dict, td: Path) -> tuple[Path, str, bool]:
-        """Fetch and decrypt a backup. The flag is True if a retired key was needed."""
+    def _fetch_checked(self, entry: dict, td: Path) -> tuple[Path, bytes, str, bool]:
+        """Fetch a backup and authenticate all of it without writing any plaintext.
+
+        Returns the ciphertext path, the key that opens it, the plaintext digest and whether
+        that key is a retired one.
+        """
         enc = td / "fetched.cvault"
         self.backend.get(entry["ref"], enc, max_bytes=entry.get("encrypted_bytes"))
         self._check_ciphertext(entry, enc)
-        plain = td / "payload.tar"
         first_error: Exception | None = None
         for i, key in enumerate([self._key(), *self._retired_keys()]):
             try:
-                with open(enc, "rb") as src, open(plain, "wb") as dst:  # "wb" discards failed attempts
-                    return plain, crypto.decrypt_stream(key, src, dst), i > 0
+                with open(enc, "rb") as src:
+                    sha = crypto.decrypt_stream(key, src, crypto.ByteCounter())
+                return enc, key, sha, i > 0
             except (crypto.DecryptionError, ValueError) as e:
                 first_error = first_error or e
         raise first_error
@@ -268,7 +288,9 @@ class Vault:
     def restore(self, dest: Path, seq: int | None = None, overwrite: bool = False) -> dict:
         """Restore a backup into ``dest``.
 
-        The archive is extracted into a staging directory next to ``dest`` (same filesystem)
+        The whole archive is authenticated and checked against the ledger digest before
+        anything is extracted, and the tar is decrypted on the fly (never written to disk).
+        It is extracted into a staging directory next to ``dest`` (same filesystem)
         and only moved into place once extraction fully succeeded, so a failed or interrupted
         restore never leaves a partial tree in ``dest``. Existing paths in ``dest`` are not
         touched unless ``overwrite`` is set; replaced paths are then kept under
@@ -277,13 +299,13 @@ class Vault:
         entry = self._find(seq)
         dest = Path(dest)
         with tempfile.TemporaryDirectory() as td:
-            plain, sha, _ = self._fetch_plain(entry, Path(td))
+            enc, key, sha, _ = self._fetch_checked(entry, Path(td))
             if sha != entry["plaintext_sha256"]:
                 raise crypto.DecryptionError("restored data does not match the recorded digest")
             dest.mkdir(parents=True, exist_ok=True)
             staging = Path(tempfile.mkdtemp(prefix=".cvault-restore-", dir=dest))
             try:
-                with tarfile.open(plain) as tar:
+                with open(enc, "rb") as src, tarfile.open(fileobj=crypto.DecryptReader(key, src), mode="r:") as tar:
                     tar.extractall(staging, filter="data")  # blocks path traversal and special files
                 self._move_into_place(staging, dest, overwrite)
             finally:
@@ -380,7 +402,7 @@ class Vault:
         try:
             entry = self._find(seq)
             with tempfile.TemporaryDirectory() as td:
-                _, sha, retired = self._fetch_plain(entry, Path(td))
+                _, _, sha, retired = self._fetch_checked(entry, Path(td))
             if retired:
                 result["used_retired_key"] = True
             result.update(restore_ok=sha == entry["plaintext_sha256"], backup_seq=entry["seq"])
