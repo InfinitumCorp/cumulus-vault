@@ -11,7 +11,7 @@ import time
 import warnings
 from pathlib import Path
 
-from . import crypto
+from . import anchor, crypto
 from .ledger import Ledger
 from .storage import Backend, StorageError
 
@@ -452,8 +452,9 @@ class Vault:
         """Read-only health summary of the vault. Never reads key material or contacts the backend.
 
         ``problems`` lists anything that needs attention: a missing key, a key file other users
-        can access, a ledger that fails its hash-chain check (or cannot be parsed), or a most
-        recent verification that failed. An empty list means healthy.
+        can access, a ledger that fails its hash-chain check (or cannot be parsed), anchor files
+        that no longer match the ledger, or a most recent verification that failed. An empty list
+        means healthy.
         """
         problems: list[str] = []
         key: dict = {"present": self.key_path.exists()}
@@ -470,11 +471,13 @@ class Vault:
         key["retired"] = len(list(self.retired_dir.glob("*.key"))) if self.retired_dir.is_dir() else 0
 
         result: dict = {"home": str(self.home), "backend": self.backend.name, "key": key}
+        readable = True
         try:
             entries = self.ledger.entries()
             ok, msg = self.ledger.verify()
         except (ValueError, OSError) as e:  # unparseable line or unreadable file
             entries, ok, msg = [], False, f"ledger unreadable: {e}"
+            readable = False
         result["ledger"] = {"ok": ok, "detail": msg, "entries": len(entries)}
         if not ok:
             problems.append(f"ledger check failed: {msg}")
@@ -508,6 +511,13 @@ class Vault:
                 problems.append(f"last verification (ledger entry {verifies[-1].get('seq')}) failed")
         anchors = self.home / "anchors"
         result["anchors"] = len(list(anchors.glob("*.ots"))) if anchors.is_dir() else 0
+        # an unreadable ledger is already a problem and gives nothing to compare against
+        result["anchor_mismatches"] = anchor.mismatches(entries, anchors) if readable else []
+        if result["anchor_mismatches"]:
+            problems.append(
+                f"anchor files do not match the ledger ({', '.join(result['anchor_mismatches'])}): the ledger "
+                f"was rewritten or truncated, or the files were damaged; keep {anchors} as evidence"
+            )
         result["problems"] = problems
         result["healthy"] = not problems
         return result
