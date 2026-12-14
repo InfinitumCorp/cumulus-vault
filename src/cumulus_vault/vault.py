@@ -305,7 +305,8 @@ class Vault:
         decision is first appended to the hash-chained ledger as a ``prune`` entry (so it is
         tamper-evident and restore/verify skip those backups), then each backend object no
         kept backup still references is retired. LocalBackend moves objects to
-        ``store/pruned/``; nothing is deleted. Refuses to run on a ledger that fails to verify.
+        ``store/pruned/``; nothing is deleted. Refuses to run on a ledger that fails to verify
+        or no longer matches an anchor file.
         """
         if keep_last is None and keep_within_days is None:
             raise ValueError("give keep_last and/or keep_within_days")
@@ -323,6 +324,12 @@ class Vault:
         ok, msg = self.ledger.verify()
         if not ok:
             raise RuntimeError(f"ledger check failed: {msg}; refusing to prune")
+        # a truncated or rewritten ledger can chain correctly and would retire the wrong objects
+        bad = anchor.mismatches(self.ledger.entries(), self.home / "anchors")
+        if bad:
+            raise RuntimeError(
+                f"anchor files do not match the ledger ({', '.join(bad)}); refusing to prune, run `cvault status`"
+            )
         live = self.live_backups()
         n_keep = max(1, keep_last or 0)
         cutoff = None
