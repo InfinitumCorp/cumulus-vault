@@ -377,15 +377,8 @@ class Vault:
         One failure does not stop the rest. Adds ``retired_objects`` (seqs moved now) to
         ``plan``, plus ``retire_failed`` and ``retire_errors`` if any object could not be moved.
         """
-        entries = self.ledger.entries()
-        pruned = self._pruned_seqs(entries)
-        backups = [e for e in entries if e.get("type") == "backup"]
-        still_used = {(e["backend"], e["ref"]) for e in backups if not _is_pruned(e, pruned)}
         retired, failed = [], {}
-        for e in backups:
-            if (not _is_pruned(e, pruned) or e["backend"] != self.backend.name
-                    or (e["backend"], e["ref"]) in still_used):
-                continue
+        for e in self._retirable(self.ledger.entries()):
             try:
                 if self.backend.retire(e["ref"]):
                     retired.append(e["seq"])
@@ -395,6 +388,26 @@ class Vault:
             plan["retired_objects"] = retired
         if failed:
             plan.update(retire_failed=list(failed), retire_errors=list(failed.values()))
+
+    def _retirable(self, entries: list[dict]) -> list[dict]:
+        """Pruned backups on this backend whose object no live backup references."""
+        pruned = self._pruned_seqs(entries)
+        backups = [e for e in entries if e.get("type") == "backup"]
+        # status may pass a damaged ledger: a ref that is not text can be neither compared nor moved
+        ours = [e for e in backups if e.get("backend") == self.backend.name and isinstance(e.get("ref"), str)]
+        still_used = {e["ref"] for e in ours if not _is_pruned(e, pruned)}
+        return [e for e in ours if _is_pruned(e, pruned) and e["ref"] not in still_used]
+
+    def _unretired(self, entries: list[dict]) -> list[int]:
+        """Seqs of pruned backups whose objects are still in active storage."""
+        left = []
+        for e in self._retirable(entries):
+            try:
+                if self.backend.is_active(e["ref"]):
+                    left.append(e["seq"])
+            except (OSError, StorageError):
+                pass  # an invalid ref is reported by the ledger check
+        return left
 
     def _fetch_checked(self, entry: dict, td: Path) -> tuple[Path, bytes, str, bool]:
         """Fetch a backup and authenticate all of it without writing any plaintext.
@@ -513,8 +526,8 @@ class Vault:
 
         ``problems`` lists anything that needs attention: a missing key, a key file other users
         can access, a ledger that fails its hash-chain check (or cannot be parsed), anchor files
-        that no longer match the ledger, or a most recent verification that failed. An empty list
-        means healthy.
+        that no longer match the ledger, objects of pruned backups still in the active local store,
+        or a most recent verification that failed. An empty list means healthy.
         """
         problems: list[str] = []
         key: dict = {"present": self.key_path.exists()}
@@ -550,7 +563,14 @@ class Vault:
             "pruned": len(backups) - len(live),
             "live_encrypted_bytes": sum(e["encrypted_bytes"] for e in live if is_int(e.get("encrypted_bytes"))),
             "latest": None,
+            "pruned_not_retired": self._unretired(entries),
         }
+        if result["backups"]["pruned_not_retired"]:
+            names = ", ".join(f"#{n}" for n in result["backups"]["pruned_not_retired"])
+            problems.append(
+                f"objects of pruned backup(s) {names} are still in the active store; re-run `cvault prune` "
+                "with your retention rule and --apply to move them"
+            )
         if live:
             last = live[-1]
             result["backups"]["latest"] = {

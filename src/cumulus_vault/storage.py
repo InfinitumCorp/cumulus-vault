@@ -43,6 +43,10 @@ class Backend:
         """
         return False
 
+    def is_active(self, ref: str) -> bool:
+        """Whether ``retire(ref)`` still has something to move. Read-only and offline."""
+        return False
+
 
 def _copy_capped(chunks, dest: Path, max_bytes: int | None, digest=None) -> None:
     """Write ``chunks`` to ``dest`` atomically (temp file + rename), enforcing ``max_bytes``.
@@ -182,6 +186,9 @@ class LocalBackend(Backend):
         self.pruned_dir.mkdir(mode=0o700, exist_ok=True)
         os.replace(src, self.pruned_dir / ref)
         return True
+
+    def is_active(self, ref: str) -> bool:
+        return self._object_path(ref).exists()
 
 
 class LighthouseBackend(Backend):
