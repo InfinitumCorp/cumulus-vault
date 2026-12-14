@@ -420,6 +420,9 @@ class Vault:
         Staging directories already in ``dest`` (left by a restore that was killed, so they
         may hold decrypted data) are listed under ``stale_staging``. They are not removed,
         because one may belong to a restore that is still running.
+
+        A ledger that fails its hash-chain check, or no longer matches an anchor file, does not
+        block the restore; the reasons are listed under ``history_warnings``.
         """
         entry = self._find(seq)
         dest = Path(dest)
@@ -438,8 +441,23 @@ class Vault:
             finally:
                 if staging.exists():
                     _remove_tree(staging)
-        extra = {"skipped": skipped, "stale_staging": stale}
+        extra = {"skipped": skipped, "stale_staging": stale, "history_warnings": self._history_problems()}
         return {**entry, **{k: found for k, found in extra.items() if found}}
+
+    def _history_problems(self) -> list[str]:
+        """Offline checks of the ledger itself, for callers that carry on despite a failure."""
+        problems = []
+        ok, msg = self.ledger.verify()
+        if not ok:
+            problems.append(f"ledger check failed: {msg}")
+        try:
+            bad = anchor.mismatches(self.ledger.entries(), self.home / "anchors")
+        except (LedgerError, OSError) as e:
+            problems.append(f"could not check the anchor files: {e}")
+        else:
+            if bad:
+                problems.append(f"anchor files do not match the ledger ({', '.join(bad)})")
+        return problems
 
     @staticmethod
     def _move_into_place(staging: Path, dest: Path, overwrite: bool) -> None:

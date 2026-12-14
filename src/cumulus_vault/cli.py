@@ -140,6 +140,9 @@ def _run(argv: list[str] | None) -> int:
                 print(f"Restored {which} to {args.dest}")
                 print("warning: its ledger entry has a damaged seq; run `cvault verify` to check the ledger",
                       file=sys.stderr)
+            for problem in e.get("history_warnings", []):
+                print(f"warning: {problem}; the restored data may not be the backup you expect, "
+                      "run `cvault status`", file=sys.stderr)
             for name in e.get("skipped", []):
                 print(f"warning: not restored (unsafe link or special file): {name!r}", file=sys.stderr)
             for path in e.get("stale_staging", []):
