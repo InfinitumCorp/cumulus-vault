@@ -556,6 +556,11 @@ class Vault:
     def verify(self, seq: int | None = None, record: bool = True) -> dict:
         ok_chain, msg = self.ledger.verify()
         result = {"ledger_ok": ok_chain, "ledger": msg}
+        # a rewritten or truncated ledger can still chain correctly; the anchors show it
+        try:
+            result["anchor_mismatches"] = anchor.mismatches(self.ledger.entries(), self.home / "anchors")
+        except (LedgerError, OSError) as e:
+            result["anchor_error"] = str(e)
         try:
             entry = self._find(seq)
             with tempfile.TemporaryDirectory() as td:

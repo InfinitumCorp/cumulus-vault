@@ -151,7 +151,13 @@ def _run(argv: list[str] | None) -> int:
         elif args.cmd == "verify":
             res = vault.verify(args.seq)
             print(json.dumps(res, indent=2))
-            return 0 if res["ledger_ok"] and res.get("restore_ok") else 2
+            if res.get("anchor_mismatches"):
+                print(f"warning: anchor files do not match the ledger ({', '.join(res['anchor_mismatches'])}); "
+                      "run `cvault status`", file=sys.stderr)
+            if "anchor_error" in res:
+                print(f"warning: could not check the anchor files: {res['anchor_error']}", file=sys.stderr)
+            anchors_ok = res.get("anchor_mismatches") == []
+            return 0 if res["ledger_ok"] and res.get("restore_ok") and anchors_ok else 2
         elif args.cmd == "prune":
             if args.keep_last is None and args.keep_within is None:
                 raise ValueError("prune needs --keep-last N and/or --keep-within DAYS")
