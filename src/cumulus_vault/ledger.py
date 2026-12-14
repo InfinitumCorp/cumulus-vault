@@ -107,17 +107,27 @@ class Ledger:
             entries.append(entry)
         return entries
 
-    def _check_tail(self) -> None:
-        """Refuse to append after a torn write (crash mid-line); appending would fuse two records."""
+    def tail_problem(self) -> str | None:
+        """Why ``append`` would refuse a torn final line, or None. Read-only and takes no lock.
+
+        Raises OSError if the file cannot be read.
+        """
         if not self.path.exists() or self.path.stat().st_size == 0:
-            return
+            return None
         with open(self.path, "rb") as f:
             f.seek(-1, os.SEEK_END)
             if f.read(1) != b"\n":
-                raise LedgerError(
+                return (
                     f"{self.path}: last entry is incomplete (interrupted write); "
                     "inspect the file and remove the partial final line before continuing"
                 )
+        return None
+
+    def _check_tail(self) -> None:
+        """Refuse to append after a torn write (crash mid-line); appending would fuse two records."""
+        problem = self.tail_problem()
+        if problem:
+            raise LedgerError(problem)
 
     def _tail_entries(self) -> list[dict]:
         """Entries to append after. Raises LedgerError if the file cannot take another. Call under the lock."""
