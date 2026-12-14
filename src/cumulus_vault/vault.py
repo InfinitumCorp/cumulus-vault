@@ -1,6 +1,7 @@
 """Backup, restore and verification workflows."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 import os
@@ -183,6 +184,9 @@ class Vault:
 
         The vault's key files and local store are left out if ``source`` contains them (listed in
         ``excluded_vault_files``); a ``source`` that is, or is inside, one of them is refused.
+
+        A ledger that cannot take a new entry fails the backup before anything is stored. If
+        recording still fails after the archive is stored, the error names its ref.
         """
         source = Path(source)
         key = self._key()
@@ -193,6 +197,7 @@ class Vault:
         for path in (resolved, *resolved.parents):
             if path.exists() and _file_id(path.stat()) in protected:
                 raise ValueError(f"refusing to back up {source}: it is the vault's key or store")
+        self.ledger.check_appendable()  # an archive that cannot be recorded is lost (and paid for)
         counter = crypto.ByteCounter()
         counter.protected = protected
         self._write_tar(source, counter)
@@ -211,7 +216,7 @@ class Vault:
             excluded = writer.excluded
             ref = self.backend.put(enc_path)
             size = enc_path.stat().st_size
-        return self.ledger.append({
+        record = {
             "type": "backup",
             "label": label or _archive_name(source),
             "source": str(source.resolve()),
@@ -224,7 +229,14 @@ class Vault:
             **({"restore_skips": skips[:_MAX_RECORDED_SKIPS], "restore_skips_total": len(skips)} if skips else {}),
             **({"excluded_vault_files": excluded[:_MAX_RECORDED_SKIPS],
                 "excluded_vault_files_total": len(excluded)} if excluded else {}),
-        })
+        }
+        try:
+            return self.ledger.append(record)
+        except (LedgerError, OSError) as e:
+            raise RuntimeError(
+                f"the encrypted archive was stored on {self.backend.name} as {ref}, "
+                f"but could not be recorded in the ledger: {e}"
+            ) from e
 
     @staticmethod
     def _write_tar(source: Path, sink) -> None:
@@ -377,15 +389,8 @@ class Vault:
         One failure does not stop the rest. Adds ``retired_objects`` (seqs moved now) to
         ``plan``, plus ``retire_failed`` and ``retire_errors`` if any object could not be moved.
         """
-        entries = self.ledger.entries()
-        pruned = self._pruned_seqs(entries)
-        backups = [e for e in entries if e.get("type") == "backup"]
-        still_used = {(e["backend"], e["ref"]) for e in backups if not _is_pruned(e, pruned)}
         retired, failed = [], {}
-        for e in backups:
-            if (not _is_pruned(e, pruned) or e["backend"] != self.backend.name
-                    or (e["backend"], e["ref"]) in still_used):
-                continue
+        for e in self._retirable(self.ledger.entries()):
             try:
                 if self.backend.retire(e["ref"]):
                     retired.append(e["seq"])
@@ -395,6 +400,26 @@ class Vault:
             plan["retired_objects"] = retired
         if failed:
             plan.update(retire_failed=list(failed), retire_errors=list(failed.values()))
+
+    def _retirable(self, entries: list[dict]) -> list[dict]:
+        """Pruned backups on this backend whose object no live backup references."""
+        pruned = self._pruned_seqs(entries)
+        backups = [e for e in entries if e.get("type") == "backup"]
+        # status may pass a damaged ledger: a ref that is not text can be neither compared nor moved
+        ours = [e for e in backups if e.get("backend") == self.backend.name and isinstance(e.get("ref"), str)]
+        still_used = {e["ref"] for e in ours if not _is_pruned(e, pruned)}
+        return [e for e in ours if _is_pruned(e, pruned) and e["ref"] not in still_used]
+
+    def _unretired(self, entries: list[dict]) -> list[int]:
+        """Seqs of pruned backups whose objects are still in active storage."""
+        left = []
+        for e in self._retirable(entries):
+            try:
+                if self.backend.is_active(e["ref"]):
+                    left.append(e["seq"])
+            except (OSError, StorageError):
+                pass  # an invalid ref is reported by the ledger check
+        return left
 
     def _fetch_checked(self, entry: dict, td: Path) -> tuple[Path, bytes, str, bool]:
         """Fetch a backup and authenticate all of it without writing any plaintext.
@@ -441,7 +466,8 @@ class Vault:
         anything is extracted, and the tar is decrypted on the fly (never written to disk).
         It is extracted into a staging directory next to ``dest`` (same filesystem)
         and only moved into place once extraction fully succeeded, so a failed or interrupted
-        restore never leaves a partial tree in ``dest``. Existing paths in ``dest`` are not
+        restore never leaves a partial tree in ``dest``. If moving into place fails or is
+        interrupted, the moves already made are undone. Existing paths in ``dest`` are not
         touched unless ``overwrite`` is set; replaced paths are then kept under
         ``dest/.cvault-replaced-<ns>/`` rather than deleted.
 
@@ -499,13 +525,38 @@ class Vault:
                 f"restore would overwrite existing paths in {dest}: {', '.join(clashes)} "
                 "(choose an empty destination or pass overwrite/--force)"
             )
-        if clashes:
-            keep = dest / f".cvault-replaced-{time.time_ns()}"
-            keep.mkdir(mode=0o700)
-            for n in clashes:
-                os.replace(dest / n, keep / n)
-        for n in names:
-            os.replace(staging / n, dest / n)
+        moves: list[tuple[Path, Path]] = []
+
+        def _move(src: Path, dst: Path) -> None:
+            moves.append((src, dst))  # noted first: a signal can arrive just after the rename
+            os.replace(src, dst)
+
+        keep = None
+        try:
+            if clashes:
+                keep = dest / f".cvault-replaced-{time.time_ns()}"
+                keep.mkdir(mode=0o700)
+                for n in clashes:
+                    _move(dest / n, keep / n)
+            for n in names:
+                _move(staging / n, dest / n)
+        except BaseException as e:
+            for src, dst in reversed(moves):
+                # undo only moves that happened, and never onto something still in the way
+                if os.path.lexists(dst) and not os.path.lexists(src):
+                    with contextlib.suppress(OSError):
+                        os.replace(dst, src)
+            if keep is not None:
+                try:
+                    keep.rmdir()  # succeeds only once everything is back
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    raise RuntimeError(
+                        f"restore failed ({e}) and not every replaced path could be put back; "
+                        f"the originals left are in {keep}"
+                    ) from e
+            raise
 
     # --- status -------------------------------------------------------------
     def status(self) -> dict:
@@ -513,8 +564,8 @@ class Vault:
 
         ``problems`` lists anything that needs attention: a missing key, a key file other users
         can access, a ledger that fails its hash-chain check (or cannot be parsed), anchor files
-        that no longer match the ledger, or a most recent verification that failed. An empty list
-        means healthy.
+        that no longer match the ledger, objects of pruned backups still in the active local store,
+        or a most recent verification that failed. An empty list means healthy.
         """
         problems: list[str] = []
         key: dict = {"present": self.key_path.exists()}
@@ -550,7 +601,14 @@ class Vault:
             "pruned": len(backups) - len(live),
             "live_encrypted_bytes": sum(e["encrypted_bytes"] for e in live if is_int(e.get("encrypted_bytes"))),
             "latest": None,
+            "pruned_not_retired": self._unretired(entries),
         }
+        if result["backups"]["pruned_not_retired"]:
+            names = ", ".join(f"#{n}" for n in result["backups"]["pruned_not_retired"])
+            problems.append(
+                f"objects of pruned backup(s) {names} are still in the active store; re-run `cvault prune` "
+                "with your retention rule and --apply to move them"
+            )
         if live:
             last = live[-1]
             result["backups"]["latest"] = {

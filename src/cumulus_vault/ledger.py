@@ -119,13 +119,29 @@ class Ledger:
                     "inspect the file and remove the partial final line before continuing"
                 )
 
+    def _tail_entries(self) -> list[dict]:
+        """Entries to append after. Raises LedgerError if the file cannot take another. Call under the lock."""
+        self._check_tail()
+        entries = self.entries()
+        if entries and not isinstance(entries[-1].get("entry_hash"), str):
+            raise LedgerError(f"{self.path}: last entry has no usable hash; refusing to append")
+        return entries
+
+    def check_appendable(self) -> None:
+        """Fail now, before any costly or irreversible work, if ``append`` would refuse.
+
+        Writes no entry. Raises LedgerError for a damaged file, OSError for an unwritable one.
+        """
+        if not self.path.exists():
+            return  # nothing to be damaged; creating the lock file here would change the vault
+        with _exclusive(self.lock_path):
+            self._tail_entries()
+            os.close(os.open(self.path, os.O_WRONLY | os.O_APPEND))
+
     def append(self, record: dict) -> dict:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with _exclusive(self.lock_path):
-            self._check_tail()
-            entries = self.entries()
-            if entries and not isinstance(entries[-1].get("entry_hash"), str):
-                raise LedgerError(f"{self.path}: last entry has no usable hash; refusing to append")
+            entries = self._tail_entries()
             entry = dict(record)
             entry["seq"] = len(entries)
             entry["prev_hash"] = entries[-1]["entry_hash"] if entries else GENESIS

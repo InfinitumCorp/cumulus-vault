@@ -106,6 +106,11 @@ def mismatches(ledger_entries: list[dict], out_dir: Path) -> list[str]:
 
 
 def anchor(ledger_entries: list[dict], out_dir: Path, calendars=CALENDARS) -> tuple[Path, Path]:
+    """Timestamp the ledger head, keeping any proof it already has.
+
+    Raises RuntimeError, before writing or sending anything, if any anchor file in ``out_dir``
+    disagrees with the ledger: a new proof must not vouch for an altered history.
+    """
     if not ledger_entries:
         raise LookupError("ledger is empty; nothing to anchor")
     head = ledger_entries[-1]
@@ -123,6 +128,15 @@ def anchor(ledger_entries: list[dict], out_dir: Path, calendars=CALENDARS) -> tu
                 "or the anchor files were altered or damaged. Nothing was changed; keep these files as "
                 "evidence and move them elsewhere before anchoring again."
             )
+    # the head can be fine while an earlier anchor shows the history was truncated or rewritten
+    bad = mismatches(ledger_entries, out_dir)
+    if bad:
+        raise RuntimeError(
+            f"anchor files do not match the ledger ({', '.join(bad)}): the ledger was rewritten or truncated, "
+            "or the files were damaged. Nothing was changed; keep these files as evidence and move them "
+            "elsewhere before anchoring again."
+        )
+    if proof.exists():
         if not checkpoint.exists():
             _write_atomic(checkpoint, content)
         return checkpoint, proof
