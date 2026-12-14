@@ -183,6 +183,9 @@ class Vault:
 
         The vault's key files and local store are left out if ``source`` contains them (listed in
         ``excluded_vault_files``); a ``source`` that is, or is inside, one of them is refused.
+
+        A ledger that cannot take a new entry fails the backup before anything is stored. If
+        recording still fails after the archive is stored, the error names its ref.
         """
         source = Path(source)
         key = self._key()
@@ -193,6 +196,7 @@ class Vault:
         for path in (resolved, *resolved.parents):
             if path.exists() and _file_id(path.stat()) in protected:
                 raise ValueError(f"refusing to back up {source}: it is the vault's key or store")
+        self.ledger.check_appendable()  # an archive that cannot be recorded is lost (and paid for)
         counter = crypto.ByteCounter()
         counter.protected = protected
         self._write_tar(source, counter)
@@ -211,7 +215,7 @@ class Vault:
             excluded = writer.excluded
             ref = self.backend.put(enc_path)
             size = enc_path.stat().st_size
-        return self.ledger.append({
+        record = {
             "type": "backup",
             "label": label or _archive_name(source),
             "source": str(source.resolve()),
@@ -224,7 +228,14 @@ class Vault:
             **({"restore_skips": skips[:_MAX_RECORDED_SKIPS], "restore_skips_total": len(skips)} if skips else {}),
             **({"excluded_vault_files": excluded[:_MAX_RECORDED_SKIPS],
                 "excluded_vault_files_total": len(excluded)} if excluded else {}),
-        })
+        }
+        try:
+            return self.ledger.append(record)
+        except (LedgerError, OSError) as e:
+            raise RuntimeError(
+                f"the encrypted archive was stored on {self.backend.name} as {ref}, "
+                f"but could not be recorded in the ledger: {e}"
+            ) from e
 
     @staticmethod
     def _write_tar(source: Path, sink) -> None:
