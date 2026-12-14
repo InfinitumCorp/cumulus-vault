@@ -1,6 +1,7 @@
 """Backup, restore and verification workflows."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 import os
@@ -465,7 +466,8 @@ class Vault:
         anything is extracted, and the tar is decrypted on the fly (never written to disk).
         It is extracted into a staging directory next to ``dest`` (same filesystem)
         and only moved into place once extraction fully succeeded, so a failed or interrupted
-        restore never leaves a partial tree in ``dest``. Existing paths in ``dest`` are not
+        restore never leaves a partial tree in ``dest``. If moving into place fails or is
+        interrupted, the moves already made are undone. Existing paths in ``dest`` are not
         touched unless ``overwrite`` is set; replaced paths are then kept under
         ``dest/.cvault-replaced-<ns>/`` rather than deleted.
 
@@ -523,13 +525,38 @@ class Vault:
                 f"restore would overwrite existing paths in {dest}: {', '.join(clashes)} "
                 "(choose an empty destination or pass overwrite/--force)"
             )
-        if clashes:
-            keep = dest / f".cvault-replaced-{time.time_ns()}"
-            keep.mkdir(mode=0o700)
-            for n in clashes:
-                os.replace(dest / n, keep / n)
-        for n in names:
-            os.replace(staging / n, dest / n)
+        moves: list[tuple[Path, Path]] = []
+
+        def _move(src: Path, dst: Path) -> None:
+            moves.append((src, dst))  # noted first: a signal can arrive just after the rename
+            os.replace(src, dst)
+
+        keep = None
+        try:
+            if clashes:
+                keep = dest / f".cvault-replaced-{time.time_ns()}"
+                keep.mkdir(mode=0o700)
+                for n in clashes:
+                    _move(dest / n, keep / n)
+            for n in names:
+                _move(staging / n, dest / n)
+        except BaseException as e:
+            for src, dst in reversed(moves):
+                # undo only moves that happened, and never onto something still in the way
+                if os.path.lexists(dst) and not os.path.lexists(src):
+                    with contextlib.suppress(OSError):
+                        os.replace(dst, src)
+            if keep is not None:
+                try:
+                    keep.rmdir()  # succeeds only once everything is back
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    raise RuntimeError(
+                        f"restore failed ({e}) and not every replaced path could be put back; "
+                        f"the originals left are in {keep}"
+                    ) from e
+            raise
 
     # --- status -------------------------------------------------------------
     def status(self) -> dict:
