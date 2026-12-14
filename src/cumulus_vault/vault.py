@@ -353,24 +353,48 @@ class Vault:
             "prune": [e["seq"] for e in drop],
             "applied": False,
         }
-        if not apply or not drop:
+        if not apply:
             return plan
+        if drop:
+            self._record_prune(plan["prune"], keep_last, keep_within_days)
+            plan["applied"] = True
+        # also covers objects an earlier prune recorded but could not move
+        self._retire_pruned(plan)
+        return plan
+
+    def _record_prune(self, seqs: list[int], keep_last: int | None, keep_within_days: float | None) -> None:
         self.ledger.append({
             "type": "prune",
-            "pruned": plan["prune"],
+            "pruned": seqs,
             **({"keep_last": keep_last} if keep_last is not None else {}),
             **({"keep_within_days": keep_within_days} if keep_within_days is not None else {}),
             "created_at": int(time.time()),
         })
-        still_used = {(e["backend"], e["ref"]) for e in keep}
-        retired = []
-        for e in drop:
-            if e.get("backend") != self.backend.name or (e["backend"], e["ref"]) in still_used:
+
+    def _retire_pruned(self, plan: dict) -> None:
+        """Retire the objects of pruned backups that no live backup references.
+
+        One failure does not stop the rest. Adds ``retired_objects`` (seqs moved now) to
+        ``plan``, plus ``retire_failed`` and ``retire_errors`` if any object could not be moved.
+        """
+        entries = self.ledger.entries()
+        pruned = self._pruned_seqs(entries)
+        backups = [e for e in entries if e.get("type") == "backup"]
+        still_used = {(e["backend"], e["ref"]) for e in backups if not _is_pruned(e, pruned)}
+        retired, failed = [], {}
+        for e in backups:
+            if (not _is_pruned(e, pruned) or e["backend"] != self.backend.name
+                    or (e["backend"], e["ref"]) in still_used):
                 continue
-            if self.backend.retire(e["ref"]):
-                retired.append(e["seq"])
-        plan.update(applied=True, retired_objects=retired)
-        return plan
+            try:
+                if self.backend.retire(e["ref"]):
+                    retired.append(e["seq"])
+            except (OSError, StorageError) as exc:
+                failed[e["seq"]] = str(exc)
+        if plan["applied"] or retired or failed:
+            plan["retired_objects"] = retired
+        if failed:
+            plan.update(retire_failed=list(failed), retire_errors=list(failed.values()))
 
     def _fetch_checked(self, entry: dict, td: Path) -> tuple[Path, bytes, str, bool]:
         """Fetch a backup and authenticate all of it without writing any plaintext.

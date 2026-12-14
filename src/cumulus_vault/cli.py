@@ -165,6 +165,12 @@ def _run(argv: list[str] | None) -> int:
             print(json.dumps(plan, indent=2))
             if plan["prune"] and not plan["applied"]:
                 print("dry run: nothing changed; re-run with --apply to prune", file=sys.stderr)
+            failures = zip(plan.get("retire_failed", []), plan.get("retire_errors", []))
+            for seq, why in failures:
+                print(f"warning: could not move the object of pruned backup #{seq}: {why}", file=sys.stderr)
+            if plan.get("retire_failed"):
+                print("fix the cause and re-run prune --apply to move what is left", file=sys.stderr)
+                return 2
         elif args.cmd == "status":
             st = vault.status()
             print(json.dumps(st, indent=2))
