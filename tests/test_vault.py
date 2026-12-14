@@ -448,8 +448,9 @@ def lighthouse(monkeypatch):
 def test_lighthouse_put_returns_valid_cid_and_sends_bearer(tmp_path, lighthouse, monkeypatch):
     seen = {}
 
-    def fake_post(url, headers, files, timeout):
-        seen.update(url=url, auth=headers["Authorization"], name=files["file"][0])
+    def fake_post(url, headers, data, timeout):
+        name = data.read().decode().split('filename="')[1].split('"')[0]
+        seen.update(url=url, auth=headers["Authorization"], name=name)
         return _FakeResponse({"Name": "x", "Hash": _GOOD_CID, "Size": "20"})
 
     monkeypatch.setattr(storage_mod.requests, "post", fake_post)

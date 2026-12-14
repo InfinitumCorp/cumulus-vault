@@ -12,7 +12,7 @@ import warnings
 from pathlib import Path
 
 from . import anchor, crypto
-from .ledger import Ledger
+from .ledger import Ledger, LedgerError, is_int, unusable_field
 from .storage import Backend, StorageError
 
 
@@ -60,6 +60,11 @@ def _archive_name(source: Path) -> str:
     so both take the name of the directory they point to.
     """
     return source.resolve().name if source.name in ("", "..") else source.name
+
+
+def _is_pruned(entry: dict, pruned: set[int]) -> bool:
+    seq = entry.get("seq")
+    return is_int(seq) and seq in pruned
 
 
 def _remove_tree(path: Path) -> None:
@@ -254,27 +259,29 @@ class Vault:
     # --- restore ----------------------------------------------------------
     def _pruned_seqs(self, entries: list[dict] | None = None) -> set[int]:
         entries = self.ledger.entries() if entries is None else entries
-        return {s for e in entries if e.get("type") == "prune" for s in e.get("pruned", [])}
+        lists = [e.get("pruned") for e in entries if e.get("type") == "prune"]
+        # damaged values are ignored here (Ledger.verify reports them) so restores still work
+        return {s for found in lists if isinstance(found, list) for s in found if is_int(s)}
 
     def live_backups(self) -> list[dict]:
         """Backup entries that have not been pruned, oldest first."""
         entries = self.ledger.entries()
         pruned = self._pruned_seqs(entries)
-        return [e for e in entries if e["type"] == "backup" and e["seq"] not in pruned]
+        return [e for e in entries if e.get("type") == "backup" and not _is_pruned(e, pruned)]
 
     def _find(self, seq: int | None) -> dict:
         entries = self.ledger.entries()
-        backups = [e for e in entries if e["type"] == "backup"]
+        backups = [e for e in entries if e.get("type") == "backup"]
         pruned = self._pruned_seqs(entries)
         if seq is not None and seq in pruned:
             raise LookupError(f"backup {seq} was pruned")
-        backups = [e for e in backups if e["seq"] not in pruned]
+        backups = [e for e in backups if not _is_pruned(e, pruned)]
         if not backups:
             raise LookupError("no backups recorded")
         if seq is None:
             return backups[-1]
         for e in backups:
-            if e["seq"] == seq:
+            if e.get("seq") == seq:
                 return e
         raise LookupError(f"no backup with seq {seq}")
 
@@ -298,7 +305,8 @@ class Vault:
         decision is first appended to the hash-chained ledger as a ``prune`` entry (so it is
         tamper-evident and restore/verify skip those backups), then each backend object no
         kept backup still references is retired. LocalBackend moves objects to
-        ``store/pruned/``; nothing is deleted. Refuses to run on a ledger that fails to verify.
+        ``store/pruned/``; nothing is deleted. Refuses to run on a ledger that fails to verify
+        or no longer matches an anchor file.
         """
         if keep_last is None and keep_within_days is None:
             raise ValueError("give keep_last and/or keep_within_days")
@@ -316,6 +324,12 @@ class Vault:
         ok, msg = self.ledger.verify()
         if not ok:
             raise RuntimeError(f"ledger check failed: {msg}; refusing to prune")
+        # a truncated or rewritten ledger can chain correctly and would retire the wrong objects
+        bad = anchor.mismatches(self.ledger.entries(), self.home / "anchors")
+        if bad:
+            raise RuntimeError(
+                f"anchor files do not match the ledger ({', '.join(bad)}); refusing to prune, run `cvault status`"
+            )
         live = self.live_backups()
         n_keep = max(1, keep_last or 0)
         cutoff = None
@@ -339,24 +353,48 @@ class Vault:
             "prune": [e["seq"] for e in drop],
             "applied": False,
         }
-        if not apply or not drop:
+        if not apply:
             return plan
+        if drop:
+            self._record_prune(plan["prune"], keep_last, keep_within_days)
+            plan["applied"] = True
+        # also covers objects an earlier prune recorded but could not move
+        self._retire_pruned(plan)
+        return plan
+
+    def _record_prune(self, seqs: list[int], keep_last: int | None, keep_within_days: float | None) -> None:
         self.ledger.append({
             "type": "prune",
-            "pruned": plan["prune"],
+            "pruned": seqs,
             **({"keep_last": keep_last} if keep_last is not None else {}),
             **({"keep_within_days": keep_within_days} if keep_within_days is not None else {}),
             "created_at": int(time.time()),
         })
-        still_used = {(e["backend"], e["ref"]) for e in keep}
-        retired = []
-        for e in drop:
-            if e.get("backend") != self.backend.name or (e["backend"], e["ref"]) in still_used:
+
+    def _retire_pruned(self, plan: dict) -> None:
+        """Retire the objects of pruned backups that no live backup references.
+
+        One failure does not stop the rest. Adds ``retired_objects`` (seqs moved now) to
+        ``plan``, plus ``retire_failed`` and ``retire_errors`` if any object could not be moved.
+        """
+        entries = self.ledger.entries()
+        pruned = self._pruned_seqs(entries)
+        backups = [e for e in entries if e.get("type") == "backup"]
+        still_used = {(e["backend"], e["ref"]) for e in backups if not _is_pruned(e, pruned)}
+        retired, failed = [], {}
+        for e in backups:
+            if (not _is_pruned(e, pruned) or e["backend"] != self.backend.name
+                    or (e["backend"], e["ref"]) in still_used):
                 continue
-            if self.backend.retire(e["ref"]):
-                retired.append(e["seq"])
-        plan.update(applied=True, retired_objects=retired)
-        return plan
+            try:
+                if self.backend.retire(e["ref"]):
+                    retired.append(e["seq"])
+            except (OSError, StorageError) as exc:
+                failed[e["seq"]] = str(exc)
+        if plan["applied"] or retired or failed:
+            plan["retired_objects"] = retired
+        if failed:
+            plan.update(retire_failed=list(failed), retire_errors=list(failed.values()))
 
     def _fetch_checked(self, entry: dict, td: Path) -> tuple[Path, bytes, str, bool]:
         """Fetch a backup and authenticate all of it without writing any plaintext.
@@ -364,6 +402,10 @@ class Vault:
         Returns the ciphertext path, the key that opens it, the plaintext digest and whether
         that key is a retired one.
         """
+        # "backend" is not needed to read a backup, so its absence does not block a restore
+        field = unusable_field(entry, ("ref", "plaintext_sha256"))
+        if field:
+            raise LedgerError(f"backup {entry.get('seq')}: ledger entry has a missing or invalid field {field!r}")
         enc = td / "fetched.cvault"
         self.backend.get(entry["ref"], enc, max_bytes=entry.get("encrypted_bytes"))
         self._check_ciphertext(entry, enc)
@@ -409,6 +451,9 @@ class Vault:
         Staging directories already in ``dest`` (left by a restore that was killed, so they
         may hold decrypted data) are listed under ``stale_staging``. They are not removed,
         because one may belong to a restore that is still running.
+
+        A ledger that fails its hash-chain check, or no longer matches an anchor file, does not
+        block the restore; the reasons are listed under ``history_warnings``.
         """
         entry = self._find(seq)
         dest = Path(dest)
@@ -427,8 +472,23 @@ class Vault:
             finally:
                 if staging.exists():
                     _remove_tree(staging)
-        extra = {"skipped": skipped, "stale_staging": stale}
+        extra = {"skipped": skipped, "stale_staging": stale, "history_warnings": self._history_problems()}
         return {**entry, **{k: found for k, found in extra.items() if found}}
+
+    def _history_problems(self) -> list[str]:
+        """Offline checks of the ledger itself, for callers that carry on despite a failure."""
+        problems = []
+        ok, msg = self.ledger.verify()
+        if not ok:
+            problems.append(f"ledger check failed: {msg}")
+        try:
+            bad = anchor.mismatches(self.ledger.entries(), self.home / "anchors")
+        except (LedgerError, OSError) as e:
+            problems.append(f"could not check the anchor files: {e}")
+        else:
+            if bad:
+                problems.append(f"anchor files do not match the ledger ({', '.join(bad)})")
+        return problems
 
     @staticmethod
     def _move_into_place(staging: Path, dest: Path, overwrite: bool) -> None:
@@ -475,7 +535,7 @@ class Vault:
         try:
             entries = self.ledger.entries()
             ok, msg = self.ledger.verify()
-        except (ValueError, OSError) as e:  # unparseable line or unreadable file
+        except (LedgerError, OSError) as e:  # damaged or unreadable file
             entries, ok, msg = [], False, f"ledger unreadable: {e}"
             readable = False
         result["ledger"] = {"ok": ok, "detail": msg, "entries": len(entries)}
@@ -484,11 +544,11 @@ class Vault:
 
         pruned = self._pruned_seqs(entries)
         backups = [e for e in entries if e.get("type") == "backup"]
-        live = [e for e in backups if e.get("seq") not in pruned]
+        live = [e for e in backups if not _is_pruned(e, pruned)]
         result["backups"] = {
             "live": len(live),
-            "pruned": len([e for e in backups if e.get("seq") in pruned]),
-            "live_encrypted_bytes": sum(int(e.get("encrypted_bytes") or 0) for e in live),
+            "pruned": len(backups) - len(live),
+            "live_encrypted_bytes": sum(e["encrypted_bytes"] for e in live if is_int(e.get("encrypted_bytes"))),
             "latest": None,
         }
         if live:
@@ -500,7 +560,8 @@ class Vault:
         verifies = [e for e in entries if e.get("type") == "verify"]
         result["last_verify"] = None
         if verifies:
-            r = verifies[-1].get("result") or {}
+            r = verifies[-1].get("result")
+            r = r if isinstance(r, dict) else {}
             result["last_verify"] = {
                 "seq": verifies[-1].get("seq"),
                 "created_at": verifies[-1].get("created_at"),
@@ -526,6 +587,11 @@ class Vault:
     def verify(self, seq: int | None = None, record: bool = True) -> dict:
         ok_chain, msg = self.ledger.verify()
         result = {"ledger_ok": ok_chain, "ledger": msg}
+        # a rewritten or truncated ledger can still chain correctly; the anchors show it
+        try:
+            result["anchor_mismatches"] = anchor.mismatches(self.ledger.entries(), self.home / "anchors")
+        except (LedgerError, OSError) as e:
+            result["anchor_error"] = str(e)
         try:
             entry = self._find(seq)
             with tempfile.TemporaryDirectory() as td:
@@ -534,7 +600,8 @@ class Vault:
                 result["used_retired_key"] = True
             if entry.get("restore_skips_total"):
                 result["restore_skips_total"] = entry["restore_skips_total"]
-            result.update(restore_ok=sha == entry["plaintext_sha256"], backup_seq=entry["seq"])
+            backup_seq = entry.get("seq") if is_int(entry.get("seq")) else None
+            result.update(restore_ok=sha == entry["plaintext_sha256"], backup_seq=backup_seq)
         except Exception as e:  # noqa: BLE001 - report any failure as a failed check
             result.update(restore_ok=False, error=str(e))
         if record and ok_chain:

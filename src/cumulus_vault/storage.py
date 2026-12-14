@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
+import secrets
 import tempfile
 from pathlib import Path
 
@@ -68,6 +70,58 @@ def _copy_capped(chunks, dest: Path, max_bytes: int | None, digest=None) -> None
         except FileNotFoundError:
             pass
         raise
+
+
+class _MultipartFile:
+    """``multipart/form-data`` body holding one file, read from disk as it is sent.
+
+    ``requests``' ``files=`` builds the whole body in memory, which a large backup cannot afford.
+    It has a length (so the upload is not chunked) and can seek (so a redirect can resend it).
+    """
+
+    def __init__(self, f, filename: str):
+        boundary = secrets.token_hex(16)
+        name = filename.replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
+        head = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode()
+        tail = f"\r\n--{boundary}--\r\n".encode()
+        self.content_type = f"multipart/form-data; boundary={boundary}"
+        size = os.fstat(f.fileno()).st_size
+        self._parts = ((io.BytesIO(head), len(head)), (f, size), (io.BytesIO(tail), len(tail)))
+        self._length = len(head) + size + len(tail)
+        self._pos = 0
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self):
+        return iter(lambda: self.read(_CHUNK), b"")
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        base = {os.SEEK_SET: 0, os.SEEK_CUR: self._pos, os.SEEK_END: self._length}[whence]
+        self._pos = max(0, base + offset)
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        """Return up to ``size`` bytes (at most one chunk), or ``b""`` at the end."""
+        if size is None or size < 0:
+            size = _CHUNK
+        start = 0
+        for part, length in self._parts:
+            if self._pos < start + length:
+                part.seek(self._pos - start)
+                data = part.read(min(size, _CHUNK, start + length - self._pos))
+                if size and not data:
+                    raise StorageError("file shrank while it was being uploaded")
+                self._pos += len(data)
+                return data
+            start += length
+        return b""
 
 
 class LocalBackend(Backend):
@@ -148,10 +202,11 @@ class LighthouseBackend(Backend):
 
     def put(self, path: Path) -> str:
         with open(path, "rb") as f:
+            body = _MultipartFile(f, Path(path).name)
             r = requests.post(
                 self.UPLOAD,
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                files={"file": (Path(path).name, f)},
+                headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": body.content_type},
+                data=body,
                 timeout=self.timeout,
             )
         r.raise_for_status()

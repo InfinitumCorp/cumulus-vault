@@ -15,6 +15,7 @@ from pathlib import Path
 from . import crypto
 from .storage import make_backend
 from .anchor import anchor
+from .ledger import LedgerError, is_int
 from .vault import Vault
 
 
@@ -132,7 +133,16 @@ def _run(argv: list[str] | None) -> int:
                       f"{', '.join(map(repr, e['restore_skips']))}", file=sys.stderr)
         elif args.cmd == "restore":
             e = vault.restore(Path(args.dest), args.seq, overwrite=args.force)
-            print(f"Restored backup #{e['seq']} to {args.dest}")
+            if is_int(e.get("seq")):
+                print(f"Restored backup #{e['seq']} to {args.dest}")
+            else:
+                which = "the newest backup" if args.seq is None else f"backup #{args.seq}"
+                print(f"Restored {which} to {args.dest}")
+                print("warning: its ledger entry has a damaged seq; run `cvault verify` to check the ledger",
+                      file=sys.stderr)
+            for problem in e.get("history_warnings", []):
+                print(f"warning: {problem}; the restored data may not be the backup you expect, "
+                      "run `cvault status`", file=sys.stderr)
             for name in e.get("skipped", []):
                 print(f"warning: not restored (unsafe link or special file): {name!r}", file=sys.stderr)
             for path in e.get("stale_staging", []):
@@ -141,7 +151,13 @@ def _run(argv: list[str] | None) -> int:
         elif args.cmd == "verify":
             res = vault.verify(args.seq)
             print(json.dumps(res, indent=2))
-            return 0 if res["ledger_ok"] and res.get("restore_ok") else 2
+            if res.get("anchor_mismatches"):
+                print(f"warning: anchor files do not match the ledger ({', '.join(res['anchor_mismatches'])}); "
+                      "run `cvault status`", file=sys.stderr)
+            if "anchor_error" in res:
+                print(f"warning: could not check the anchor files: {res['anchor_error']}", file=sys.stderr)
+            anchors_ok = res.get("anchor_mismatches") == []
+            return 0 if res["ledger_ok"] and res.get("restore_ok") and anchors_ok else 2
         elif args.cmd == "prune":
             if args.keep_last is None and args.keep_within is None:
                 raise ValueError("prune needs --keep-last N and/or --keep-within DAYS")
@@ -149,6 +165,12 @@ def _run(argv: list[str] | None) -> int:
             print(json.dumps(plan, indent=2))
             if plan["prune"] and not plan["applied"]:
                 print("dry run: nothing changed; re-run with --apply to prune", file=sys.stderr)
+            failures = zip(plan.get("retire_failed", []), plan.get("retire_errors", []))
+            for seq, why in failures:
+                print(f"warning: could not move the object of pruned backup #{seq}: {why}", file=sys.stderr)
+            if plan.get("retire_failed"):
+                print("fix the cause and re-run prune --apply to move what is left", file=sys.stderr)
+                return 2
         elif args.cmd == "status":
             st = vault.status()
             print(json.dumps(st, indent=2))
@@ -162,9 +184,11 @@ def _run(argv: list[str] | None) -> int:
             cp, proof = anchor(vault.ledger.entries(), vault.home / "anchors")
             print(f"Anchored {cp.name}; proof {proof} (run `ots upgrade` later, then `ots verify`)")
         elif args.cmd == "log":
-            for e in vault.ledger.entries():
-                print(json.dumps(e, sort_keys=True))
             ok, msg = vault.ledger.verify()
+            # a damaged file has no entries that can be shown; the warning names the bad line
+            with contextlib.suppress(LedgerError):
+                for e in vault.ledger.entries():
+                    print(json.dumps(e, sort_keys=True))
             if not ok:
                 print(f"warning: ledger check failed: {msg}", file=sys.stderr)
                 return 2

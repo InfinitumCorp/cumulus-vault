@@ -89,7 +89,8 @@ def _rewrite_ledger(v, keep):
     """Replace history with a new, internally valid chain (passes the hash-chain check)."""
     v.ledger.path.unlink()
     for i in range(keep):
-        v.ledger.append({"type": "backup", "label": f"forged{i}"})
+        v.ledger.append({"type": "backup", "label": f"forged{i}", "backend": "local",
+                         "ref": "0" * 64, "plaintext_sha256": "0" * 64})
     assert v.ledger.verify()[0]
 
 
