@@ -643,6 +643,11 @@ class Vault:
 
     # --- verification -----------------------------------------------------
     def verify(self, seq: int | None = None, record: bool = True) -> dict:
+        """Check the ledger and anchors, test-restore a backup and log the outcome.
+
+        If the outcome cannot be written to the ledger it is still returned, with the reason
+        under ``record_error``.
+        """
         ok_chain, msg = self.ledger.verify()
         result = {"ledger_ok": ok_chain, "ledger": msg}
         # a rewritten or truncated ledger can still chain correctly; the anchors show it
@@ -663,5 +668,8 @@ class Vault:
         except Exception as e:  # noqa: BLE001 - report any failure as a failed check
             result.update(restore_ok=False, error=str(e))
         if record and ok_chain:
-            self.ledger.append({"type": "verify", "result": result, "created_at": int(time.time())})
+            try:
+                self.ledger.append({"type": "verify", "result": dict(result), "created_at": int(time.time())})
+            except (LedgerError, OSError) as e:
+                result["record_error"] = str(e)
         return result

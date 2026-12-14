@@ -156,8 +156,11 @@ def _run(argv: list[str] | None) -> int:
                       "run `cvault status`", file=sys.stderr)
             if "anchor_error" in res:
                 print(f"warning: could not check the anchor files: {res['anchor_error']}", file=sys.stderr)
-            anchors_ok = res.get("anchor_mismatches") == []
-            return 0 if res["ledger_ok"] and res.get("restore_ok") and anchors_ok else 2
+            if "record_error" in res:
+                print(f"warning: this result was not recorded in the ledger: {res['record_error']}",
+                      file=sys.stderr)
+            passed = res["ledger_ok"] and res.get("restore_ok") and res.get("anchor_mismatches") == []
+            return 0 if passed and "record_error" not in res else 2
         elif args.cmd == "prune":
             if args.keep_last is None and args.keep_within is None:
                 raise ValueError("prune needs --keep-last N and/or --keep-within DAYS")
