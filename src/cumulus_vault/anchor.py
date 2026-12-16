@@ -29,6 +29,7 @@ MAX_RESPONSE = 10_000
 _MAX_DEPTH = 256
 _MAX_MSG = 4096
 _MAX_PAYLOAD = 8192
+_MAX_PROOF = 1_000_000  # far above any real proof, pending or upgraded
 _BINARY_OPS = (0xF0, 0xF1)  # append, prepend
 _HASH_OPS = {0x02: 20, 0x03: 20, 0x08: 32, 0x67: 32}  # sha1, ripemd160, sha256, keccak256
 _REVERSE, _HEXLIFY = 0xF2, 0xF3
@@ -209,6 +210,30 @@ def mismatches(ledger_entries: list[dict], out_dir: Path) -> list[str]:
         if found != expected:
             bad.append(path.name)
     return bad
+
+
+def _unusable(proof: Path) -> bool:
+    """True unless the calendar data after the proof's header and digest is a well-formed timestamp."""
+    try:
+        with open(proof, "rb") as f:
+            data = f.read(_MAX_PROOF + 1)
+        if len(data) > _MAX_PROOF:
+            return True
+        _branches(data[len(HEADER) + len(OP_SHA256) + hashlib.sha256().digest_size:])
+    except (OSError, ValueError):
+        return True
+    return False
+
+
+def damaged_proofs(out_dir: Path) -> list[str]:
+    """Names of saved proofs whose calendar data is unreadable, cut off or not a timestamp.
+
+    Offline and read-only. Says nothing about which ledger a proof belongs to (see ``mismatches``).
+    """
+    return [
+        p.name for p in sorted(Path(out_dir).glob("checkpoint-*.json.ots"))
+        if re.fullmatch(r"checkpoint-\d+\.json\.ots", p.name) and _unusable(p)
+    ]
 
 
 def anchor(ledger_entries: list[dict], out_dir: Path, calendars=CALENDARS) -> tuple[Path, Path]:

@@ -5,10 +5,14 @@ from cumulus_vault import anchor as anc
 from cumulus_vault.cli import main
 
 
+# a pending attestation, as a calendar would return
+PENDING = b"\x00" + bytes.fromhex("83dfe30d2ef90c8e") + b"\x06\x05a.com"
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch, capsys):
     """A vault with three backups and an anchor of the third."""
-    monkeypatch.setattr(anc, "submit", lambda digest, calendars=None: [b"stamp"])
+    monkeypatch.setattr(anc, "submit", lambda digest, calendars=None: [PENDING])
     home = tmp_path / "home"
     assert main(["--home", str(home), "init"]) == 0
     for text in ("a", "b", "c"):

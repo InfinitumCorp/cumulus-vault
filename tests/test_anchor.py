@@ -16,7 +16,8 @@ def calls(monkeypatch):
 
     def fake(digest, calendars=None):
         seen.append(digest)
-        return [b"stamp-%d" % len(seen)]
+        uri = b"stamp-%d" % len(seen)  # a pending attestation, as a calendar would return
+        return [b"\x00" + bytes.fromhex("83dfe30d2ef90c8e") + bytes([len(uri) + 1, len(uri)]) + uri]
 
     monkeypatch.setattr(anc, "submit", fake)
     return seen

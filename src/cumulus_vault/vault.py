@@ -564,8 +564,8 @@ class Vault:
 
         ``problems`` lists anything that needs attention: a missing key, a key file other users
         can access, a ledger that fails its hash-chain check (or cannot be parsed), anchor files
-        that no longer match the ledger, objects of pruned backups still in the active local store,
-        or a most recent verification that failed. An empty list means healthy.
+        that no longer match the ledger, proofs without a usable timestamp, objects of pruned backups
+        still in the active local store, or a most recent verification that failed. An empty list means healthy.
         """
         problems: list[str] = []
         key: dict = {"present": self.key_path.exists()}
@@ -647,6 +647,15 @@ class Vault:
             problems.append(
                 f"anchor files do not match the ledger ({', '.join(result['anchor_mismatches'])}): the ledger "
                 f"was rewritten or truncated, or the files were damaged; keep {anchors} as evidence"
+            )
+        # a proof that also mismatches the ledger is already reported above
+        result["anchor_damaged_proofs"] = [
+            n for n in anchor.damaged_proofs(anchors) if n not in result["anchor_mismatches"]
+        ]
+        if result["anchor_damaged_proofs"]:
+            problems.append(
+                f"proof(s) with no usable calendar timestamp ({', '.join(result['anchor_damaged_proofs'])}): "
+                f"they prove nothing; move them out of {anchors}, then run `cvault anchor`"
             )
         result["problems"] = problems
         result["healthy"] = not problems
