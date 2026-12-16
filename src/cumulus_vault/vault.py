@@ -109,7 +109,12 @@ class Vault:
         self._write_private(archived, old)
         staged = self.home / f"vault.key.{os.getpid()}.new"
         self._write_private(staged, master)
-        os.replace(staged, self.key_path)  # atomic: the vault is never left without a key
+        try:
+            os.replace(staged, self.key_path)  # atomic: the vault is never left without a key
+        except BaseException:
+            with contextlib.suppress(OSError):
+                staged.unlink()
+            raise
         return archived
 
     @staticmethod
@@ -127,12 +132,20 @@ class Vault:
 
     @staticmethod
     def _write_private(path: Path, data: bytes) -> None:
-        """Create a new owner-only file. It is never readable by others, even briefly."""
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
+        """Create a new owner-only file. It is never readable by others, even briefly.
+
+        If the write does not finish (disk full, interrupt), the file is removed again.
+        """
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # never an existing file
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            raise
 
     def _retired_keys(self) -> list[bytes]:
         return [p.read_bytes() for p in sorted(self.retired_dir.glob("*.key"), reverse=True)]
