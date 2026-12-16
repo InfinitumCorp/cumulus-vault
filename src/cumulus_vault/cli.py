@@ -194,8 +194,8 @@ def _run(argv: list[str] | None) -> int:
             print(f"Anchored {cp.name}; proof {proof} (run `ots upgrade` later, then `ots verify`)")
         elif args.cmd == "log":
             ok, msg = vault.ledger.verify()
-            # a damaged file has no entries that can be shown; the warning names the bad line
-            with contextlib.suppress(LedgerError):
+            # a damaged or unreadable file has no entries that can be shown; the warning names the bad line
+            with contextlib.suppress(LedgerError, OSError):
                 for e in vault.ledger.entries():
                     print(json.dumps(e, sort_keys=True))
             if not ok:

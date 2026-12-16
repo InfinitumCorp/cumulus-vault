@@ -180,6 +180,8 @@ class Ledger:
             entries = self.entries()
         except LedgerError as e:
             return False, str(e)
+        except OSError as e:
+            return False, f"ledger unreadable: {e}"
         for i, e in enumerate(entries):
             # True == 1 and 1.0 == 1, so the type is checked too
             if not is_int(e.get("seq")) or e["seq"] != i:
