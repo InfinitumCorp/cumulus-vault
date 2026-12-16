@@ -159,9 +159,16 @@ class Ledger:
             line = (json.dumps(entry, sort_keys=True) + "\n").encode()
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
+                start = os.fstat(fd).st_size
                 view = memoryview(line)
-                while view:
-                    view = view[os.write(fd, view):]
+                try:
+                    while view:
+                        view = view[os.write(fd, view):]
+                except BaseException:  # disk full, SIGTERM, Ctrl-C
+                    # take back our own partial line, or every later append would be refused
+                    with contextlib.suppress(OSError):
+                        os.ftruncate(fd, start)
+                    raise
                 os.fsync(fd)
             finally:
                 os.close(fd)
