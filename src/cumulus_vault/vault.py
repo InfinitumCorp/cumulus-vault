@@ -109,7 +109,12 @@ class Vault:
         self._write_private(archived, old)
         staged = self.home / f"vault.key.{os.getpid()}.new"
         self._write_private(staged, master)
-        os.replace(staged, self.key_path)  # atomic: the vault is never left without a key
+        try:
+            os.replace(staged, self.key_path)  # atomic: the vault is never left without a key
+        except BaseException:
+            with contextlib.suppress(OSError):
+                staged.unlink()
+            raise
         return archived
 
     @staticmethod
@@ -127,12 +132,20 @@ class Vault:
 
     @staticmethod
     def _write_private(path: Path, data: bytes) -> None:
-        """Create a new owner-only file. It is never readable by others, even briefly."""
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
+        """Create a new owner-only file. It is never readable by others, even briefly.
+
+        If the write does not finish (disk full, interrupt), the file is removed again.
+        """
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # never an existing file
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            raise
 
     def _retired_keys(self) -> list[bytes]:
         return [p.read_bytes() for p in sorted(self.retired_dir.glob("*.key"), reverse=True)]
@@ -564,8 +577,8 @@ class Vault:
 
         ``problems`` lists anything that needs attention: a missing key, a key file other users
         can access, a ledger that fails its hash-chain check (or cannot be parsed), anchor files
-        that no longer match the ledger, objects of pruned backups still in the active local store,
-        or a most recent verification that failed. An empty list means healthy.
+        that no longer match the ledger, proofs without a usable timestamp, objects of pruned backups
+        still in the active local store, or a most recent verification that failed. An empty list means healthy.
         """
         problems: list[str] = []
         key: dict = {"present": self.key_path.exists()}
@@ -647,6 +660,15 @@ class Vault:
             problems.append(
                 f"anchor files do not match the ledger ({', '.join(result['anchor_mismatches'])}): the ledger "
                 f"was rewritten or truncated, or the files were damaged; keep {anchors} as evidence"
+            )
+        # a proof that also mismatches the ledger is already reported above
+        result["anchor_damaged_proofs"] = [
+            n for n in anchor.damaged_proofs(anchors) if n not in result["anchor_mismatches"]
+        ]
+        if result["anchor_damaged_proofs"]:
+            problems.append(
+                f"proof(s) with no usable calendar timestamp ({', '.join(result['anchor_damaged_proofs'])}): "
+                f"they prove nothing; move them out of {anchors}, then run `cvault anchor`"
             )
         result["problems"] = problems
         result["healthy"] = not problems

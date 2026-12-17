@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import crypto
 from .storage import make_backend
-from .anchor import anchor
+from .anchor import anchor, damaged_proofs
 from .ledger import LedgerError, is_int
 from .vault import Vault
 
@@ -185,11 +185,17 @@ def _run(argv: list[str] | None) -> int:
             if not ok:
                 raise RuntimeError(f"ledger check failed: {msg}")
             cp, proof = anchor(vault.ledger.entries(), vault.home / "anchors")
+            if proof.name in damaged_proofs(proof.parent):
+                # the first proof is kept, but it must not be reported as an anchor
+                print(f"warning: not anchored: {proof} holds no usable calendar timestamp; it was left as it is. "
+                      "Move it elsewhere and run anchor again, which timestamps the head as of now.",
+                      file=sys.stderr)
+                return 2
             print(f"Anchored {cp.name}; proof {proof} (run `ots upgrade` later, then `ots verify`)")
         elif args.cmd == "log":
             ok, msg = vault.ledger.verify()
-            # a damaged file has no entries that can be shown; the warning names the bad line
-            with contextlib.suppress(LedgerError):
+            # a damaged or unreadable file has no entries that can be shown; the warning names the bad line
+            with contextlib.suppress(LedgerError, OSError):
                 for e in vault.ledger.entries():
                     print(json.dumps(e, sort_keys=True))
             if not ok:

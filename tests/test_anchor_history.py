@@ -5,13 +5,17 @@ from cumulus_vault import anchor as anc
 from cumulus_vault.cli import main
 
 
+# a pending attestation, as a calendar would return
+PENDING = b"\x00" + bytes.fromhex("83dfe30d2ef90c8e") + b"\x06\x05a.com"
+
+
 @pytest.fixture
 def calls(monkeypatch):
     seen = []
 
     def fake(digest, calendars=None):
         seen.append(digest)
-        return [b"stamp"]
+        return [PENDING]
 
     monkeypatch.setattr(anc, "submit", fake)
     return seen
