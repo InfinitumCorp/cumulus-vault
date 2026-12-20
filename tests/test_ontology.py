@@ -53,6 +53,7 @@ def test_ontology_metrics_and_lineage(tmp_path):
 def test_ontology_actions_audit_and_dry_run(tmp_path):
     reg = OntologyRegistry(tmp_path / "ontology.json")
     reg.put_object("KeyVersion", {"key_id": "k1", "rotation_age_days": 10, "algorithm": "inf512"})
+    reg.grant_role("admin_user", "ontology_admin")  # explicit RBAC binding (no name-based trust)
 
     # Dry-run
     preview = reg.execute_action("rotate_key_metadata", "admin_user", "k1", {"new_age": 0}, dry_run=True)
