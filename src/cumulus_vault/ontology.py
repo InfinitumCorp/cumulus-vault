@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +30,26 @@ class LineageError(OntologyError):
     pass
 
 
+PROPERTY_TYPES = frozenset({"str", "int", "float", "bool", "dict", "list"})
+CARDINALITIES = frozenset({"one-to-one", "one-to-many", "many-to-one", "many-to-many"})
+
+
+def _check_value_type(name: str, expected_type: str, val: Any, exc: type[OntologyError]) -> None:
+    """Strict type check; bool is not accepted where int/float is declared."""
+    ok = {
+        "int": isinstance(val, int) and not isinstance(val, bool),
+        "float": isinstance(val, (int, float)) and not isinstance(val, bool),
+        "str": isinstance(val, str),
+        "bool": isinstance(val, bool),
+        "dict": isinstance(val, dict),
+        "list": isinstance(val, list),
+    }.get(expected_type)
+    if ok is None:
+        raise exc(f"'{name}' declares unknown type '{expected_type}'.")
+    if not ok:
+        raise exc(f"'{name}' must be {expected_type}, got {type(val).__name__}")
+
+
 @dataclass
 class ObjectType:
     name: str
@@ -43,19 +64,21 @@ class ObjectType:
             raise SchemaError(f"Object type '{self.name}' is deprecated and cannot accept new instances.")
         if self.primary_key not in data:
             raise SchemaError(f"Instance of '{self.name}' missing primary key '{self.primary_key}'.")
+        unknown = sorted(set(data) - set(self.properties))
+        if unknown:
+            raise SchemaError(f"Instance of '{self.name}' has undeclared properties: {', '.join(unknown)}")
         for prop, expected_type in self.properties.items():
             if prop in data:
-                val = data[prop]
-                if expected_type == "int" and not isinstance(val, int):
-                    raise SchemaError(f"Property '{prop}' must be int, got {type(val).__name__}")
-                elif expected_type == "str" and not isinstance(val, str):
-                    raise SchemaError(f"Property '{prop}' must be str, got {type(val).__name__}")
-                elif expected_type == "float" and not isinstance(val, (int, float)):
-                    raise SchemaError(f"Property '{prop}' must be float, got {type(val).__name__}")
-                elif expected_type == "bool" and not isinstance(val, bool):
-                    raise SchemaError(f"Property '{prop}' must be bool, got {type(val).__name__}")
-                elif expected_type == "dict" and not isinstance(val, dict):
-                    raise SchemaError(f"Property '{prop}' must be dict, got {type(val).__name__}")
+                _check_value_type(f"Property '{prop}'", expected_type, data[prop], SchemaError)
+
+    def validate_definition(self) -> None:
+        if not self.name:
+            raise SchemaError("Object type needs a name.")
+        if self.primary_key not in self.properties:
+            raise SchemaError(f"Primary key '{self.primary_key}' of '{self.name}' is not a declared property.")
+        for prop, t in self.properties.items():
+            if t not in PROPERTY_TYPES:
+                raise SchemaError(f"Property '{prop}' of '{self.name}' has unknown type '{t}'.")
 
 
 @dataclass
@@ -100,6 +123,7 @@ class OntologyRegistry:
         self.links: list[dict[str, Any]] = []  # list of {link_type, source_type, source_pk, target_type, target_pk}
         self.lineage_edges: list[dict[str, Any]] = []  # list of {upstream, transformation, downstream}
         self.audit_log: list[dict[str, Any]] = []  # append-only hash-chained audit log
+        self.schema_history: list[dict[str, Any]] = []  # recorded object-type version changes
 
         if self.persistence_path and self.persistence_path.exists():
             self.load()
@@ -107,12 +131,47 @@ class OntologyRegistry:
             self._seed_default_domain()
 
     def register_object_type(self, obj_type: ObjectType) -> None:
+        """Register or re-register an object type.
+
+        Re-registering with a different primary key, properties or deprecation
+        state bumps schema_version and records the change in schema_history.
+        """
+        obj_type.validate_definition()
+        old = self.object_types.get(obj_type.name)
+        if old is not None:
+            changed = (old.primary_key, old.properties, old.deprecated) != (
+                obj_type.primary_key, obj_type.properties, obj_type.deprecated)
+            if not changed:
+                obj_type.schema_version = old.schema_version
+                self.object_types[obj_type.name] = obj_type
+                self.save()
+                return
+            obj_type.schema_version = max(obj_type.schema_version, old.schema_version + 1)
+            self.schema_history.append({
+                "object_type": obj_type.name,
+                "from_version": old.schema_version,
+                "to_version": obj_type.schema_version,
+                "added": sorted(set(obj_type.properties) - set(old.properties)),
+                "removed": sorted(set(old.properties) - set(obj_type.properties)),
+                "deprecated": obj_type.deprecated,
+                "timestamp": time.time(),
+            })
         self.object_types[obj_type.name] = obj_type
         if obj_type.name not in self.objects:
             self.objects[obj_type.name] = {}
         self.save()
 
+    def deprecate_object_type(self, name: str) -> ObjectType:
+        if name not in self.object_types:
+            raise SchemaError(f"Object type '{name}' not registered.")
+        old = self.object_types[name]
+        self.register_object_type(ObjectType(old.name, old.primary_key, dict(old.properties),
+                                             old.schema_version, dict(old.metadata), True))
+        return self.object_types[name]
+
     def register_link_type(self, link_type: LinkType) -> None:
+        if link_type.cardinality not in CARDINALITIES:
+            raise SchemaError(f"Unknown cardinality '{link_type.cardinality}' for link type '{link_type.name}'.")
         if link_type.source_type not in self.object_types:
             raise SchemaError(f"Source object type '{link_type.source_type}' not registered.")
         if link_type.target_type not in self.object_types:
@@ -157,6 +216,10 @@ class OntologyRegistry:
             raise SchemaError(f"Target object '{target_pk}' of type '{lt.target_type}' not found.")
 
         # Check cardinality constraints
+        for lk in self.links:
+            if (lk["link_type"] == link_type_name and lk["source_pk"] == str(source_pk)
+                    and lk["target_pk"] == str(target_pk)):
+                raise SchemaError(f"Link '{link_type_name}' {source_pk}->{target_pk} already exists.")
         if lt.cardinality == "one-to-one":
             for lk in self.links:
                 if lk["link_type"] == link_type_name:
@@ -168,6 +231,10 @@ class OntologyRegistry:
             for lk in self.links:
                 if lk["link_type"] == link_type_name and lk["target_pk"] == str(target_pk):
                     raise SchemaError(f"One-to-many cardinality violation: target '{target_pk}' already has a source.")
+        elif lt.cardinality == "many-to-one":
+            for lk in self.links:
+                if lk["link_type"] == link_type_name and lk["source_pk"] == str(source_pk):
+                    raise SchemaError(f"Many-to-one cardinality violation: source '{source_pk}' already has a target.")
 
         link_record = {
             "link_type": link_type_name,
@@ -214,11 +281,10 @@ class OntologyRegistry:
         for p_name, p_type in at.parameters.items():
             if p_name not in parameters:
                 raise PolicyError(f"Missing parameter '{p_name}' for action '{action_name}'.")
-            val = parameters[p_name]
-            if p_type == "int" and not isinstance(val, int):
-                raise PolicyError(f"Parameter '{p_name}' must be int, got {type(val).__name__}")
-            elif p_type == "str" and not isinstance(val, str):
-                raise PolicyError(f"Parameter '{p_name}' must be str, got {type(val).__name__}")
+            _check_value_type(f"Parameter '{p_name}'", p_type, parameters[p_name], PolicyError)
+        extra = sorted(set(parameters) - set(at.parameters))
+        if extra:
+            raise PolicyError(f"Unknown parameters for action '{action_name}': {', '.join(extra)}")
 
         # Check preconditions
         for pre in at.preconditions:
@@ -337,6 +403,16 @@ class OntologyRegistry:
         self.register_link_type(LinkType("SecretMetadata-has-KeyVersion", "SecretMetadata", "KeyVersion", "one-to-many"))
         self.register_link_type(LinkType("AccessPolicy-governs-Vault", "AccessPolicy", "Vault", "many-to-one"))
 
+        self._bind_domain_behaviour()
+
+        # Add initial lineage
+        self.add_lineage("Vault Storage Files", "Vault Initialization", "Vault")
+        self.add_lineage("Vault", "Secret Encryption Engine", "SecretMetadata")
+        self.add_lineage("SecretMetadata", "Key Rotation Scheduler", "KeyVersion")
+
+    def _bind_domain_behaviour(self) -> None:
+        """Bind the built-in metrics and actions. They hold callables, so they
+        are not stored in the JSON file and must be re-bound after every load."""
         self.register_metric(MetricDefinition("rotation_age", "KeyVersion", "Age of key version in days", lambda obj: obj.get("rotation_age_days", 0)))
         self.register_metric(MetricDefinition("access_count", "AccessPolicy", "Access permission scope count", lambda obj: len(obj.get("permissions", ""))))
 
@@ -354,11 +430,6 @@ class OntologyRegistry:
             executor=lambda obj, params: obj.update({"permissions": ""})
         ))
 
-        # Add initial lineage
-        self.add_lineage("Vault Storage Files", "Vault Initialization", "Vault")
-        self.add_lineage("Vault", "Secret Encryption Engine", "SecretMetadata")
-        self.add_lineage("SecretMetadata", "Key Rotation Scheduler", "KeyVersion")
-
     def save(self) -> None:
         if not self.persistence_path:
             return
@@ -368,11 +439,23 @@ class OntologyRegistry:
             "objects": self.objects,
             "links": self.links,
             "lineage_edges": self.lineage_edges,
-            "audit_log": self.audit_log
+            "audit_log": self.audit_log,
+            "schema_history": self.schema_history,
         }
         self.persistence_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.persistence_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        tmp = self.persistence_path.with_name(self.persistence_path.name + ".tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.persistence_path)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+            raise
 
     def load(self) -> None:
         if not self.persistence_path or not self.persistence_path.exists():
@@ -400,5 +483,12 @@ class OntologyRegistry:
         self.links = data.get("links", [])
         self.lineage_edges = data.get("lineage_edges", [])
         self.audit_log = data.get("audit_log", [])
+        self.schema_history = data.get("schema_history", [])
         if not self.object_types:
             self._seed_default_domain()
+        else:
+            # Re-bind built-in metrics/actions only where the persisted schema still
+            # has their object types; never overwrite persisted data.
+            needed = {"KeyVersion", "AccessPolicy"}
+            if needed <= set(self.object_types):
+                self._bind_domain_behaviour()

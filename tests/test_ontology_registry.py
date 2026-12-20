@@ -1,0 +1,128 @@
+"""Registry, schema-version and link-cardinality hardening for the Unity Ontology."""
+import json
+
+import pytest
+
+from cumulus_vault.ontology import (
+    LinkType, ObjectType, OntologyRegistry, PolicyError, SchemaError,
+)
+
+
+def test_metrics_and_actions_survive_reload(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    reg.put_object("KeyVersion", {"key_id": "k1", "rotation_age_days": 30, "algorithm": "inf512"})
+    reg2 = OntologyRegistry(p)
+    assert reg2.compute_metric("rotation_age", "k1") == 30
+    res = reg2.execute_action("rotate_key_metadata", "admin", "k1", {"new_age": 0})
+    assert res["status"] == "committed"
+    assert OntologyRegistry(p).get_object("KeyVersion", "k1")["rotation_age_days"] == 0
+
+
+def test_reload_does_not_duplicate_seed_lineage(tmp_path):
+    p = tmp_path / "o.json"
+    n = len(OntologyRegistry(p).lineage_edges)
+    assert len(OntologyRegistry(p).lineage_edges) == n
+
+
+def test_undeclared_property_rejected_keeps_secret_values_out(tmp_path):
+    reg = OntologyRegistry(tmp_path / "o.json")
+    with pytest.raises(SchemaError, match="undeclared"):
+        reg.put_object("SecretMetadata", {"secret_name": "db", "version_count": 1, "value": "hunter2"})
+    assert reg.get_object("SecretMetadata", "db") is None
+    assert "hunter2" not in (tmp_path / "o.json").read_text()
+
+
+def test_bool_is_not_an_int(tmp_path):
+    reg = OntologyRegistry(tmp_path / "o.json")
+    with pytest.raises(SchemaError):
+        reg.put_object("SecretMetadata", {"secret_name": "db", "version_count": True})
+    reg.put_object("KeyVersion", {"key_id": "k1", "rotation_age_days": 3})
+    with pytest.raises(PolicyError):
+        reg.execute_action("rotate_key_metadata", "admin", "k1", {"new_age": False})
+
+
+def test_unknown_action_parameter_rejected(tmp_path):
+    reg = OntologyRegistry(tmp_path / "o.json")
+    reg.put_object("KeyVersion", {"key_id": "k1", "rotation_age_days": 3})
+    with pytest.raises(PolicyError, match="Unknown parameters"):
+        reg.execute_action("rotate_key_metadata", "admin", "k1", {"new_age": 1, "sneaky": "x"})
+    assert reg.audit_log == []
+
+
+def test_bad_definitions_rejected(tmp_path):
+    reg = OntologyRegistry(tmp_path / "o.json")
+    with pytest.raises(SchemaError):
+        reg.register_object_type(ObjectType("X", "id", {"name": "str"}))  # pk not declared
+    with pytest.raises(SchemaError):
+        reg.register_object_type(ObjectType("X", "id", {"id": "uuid"}))  # unknown type
+    with pytest.raises(SchemaError):
+        reg.register_link_type(LinkType("bad", "Vault", "KeyVersion", "some-to-few"))
+    assert "X" not in reg.object_types and "bad" not in reg.link_types
+
+
+def test_schema_version_bump_recorded_and_persisted(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    assert reg.object_types["Vault"].schema_version == 1
+    # identical re-registration: no bump
+    reg.register_object_type(ObjectType("Vault", "vault_id", {"vault_id": "str", "name": "str", "created_at": "float"}))
+    assert reg.object_types["Vault"].schema_version == 1 and reg.schema_history == []
+    reg.register_object_type(ObjectType("Vault", "vault_id",
+                                        {"vault_id": "str", "name": "str", "created_at": "float", "region": "str"}))
+    assert reg.object_types["Vault"].schema_version == 2
+    h = reg.schema_history[-1]
+    assert (h["from_version"], h["to_version"], h["added"], h["removed"]) == (1, 2, ["region"], [])
+    reg2 = OntologyRegistry(p)
+    assert reg2.object_types["Vault"].schema_version == 2
+    assert reg2.schema_history[-1]["added"] == ["region"]
+
+
+def test_deprecation_blocks_new_writes_and_bumps_version(tmp_path):
+    reg = OntologyRegistry(tmp_path / "o.json")
+    ot = reg.deprecate_object_type("AuditEvent")
+    assert ot.deprecated and ot.schema_version == 2
+    with pytest.raises(SchemaError, match="deprecated"):
+        reg.put_object("AuditEvent", {"event_id": "e1", "action": "x", "timestamp": 1.0})
+    with pytest.raises(SchemaError):
+        reg.deprecate_object_type("Nope")
+
+
+def test_many_to_one_enforced(tmp_path):
+    reg = OntologyRegistry(tmp_path / "o.json")
+    reg.put_object("AccessPolicy", {"policy_id": "p1", "principal": "admin", "permissions": "r"})
+    reg.put_object("AccessPolicy", {"policy_id": "p2", "principal": "ops", "permissions": "rw"})
+    reg.put_object("Vault", {"vault_id": "v1", "name": "a", "created_at": 1.0})
+    reg.put_object("Vault", {"vault_id": "v2", "name": "b", "created_at": 1.0})
+    reg.link_objects("AccessPolicy-governs-Vault", "p1", "v1")
+    reg.link_objects("AccessPolicy-governs-Vault", "p2", "v1")  # many policies -> one vault
+    with pytest.raises(SchemaError, match="Many-to-one"):
+        reg.link_objects("AccessPolicy-governs-Vault", "p1", "v2")
+
+
+def test_duplicate_link_rejected_even_many_to_many(tmp_path):
+    reg = OntologyRegistry(tmp_path / "o.json")
+    reg.register_object_type(ObjectType("Tag", "tag", {"tag": "str"}))
+    reg.register_link_type(LinkType("Vault-tagged-Tag", "Vault", "Tag", "many-to-many"))
+    reg.put_object("Vault", {"vault_id": "v1", "name": "a", "created_at": 1.0})
+    reg.put_object("Tag", {"tag": "prod"})
+    reg.link_objects("Vault-tagged-Tag", "v1", "prod")
+    with pytest.raises(SchemaError, match="already exists"):
+        reg.link_objects("Vault-tagged-Tag", "v1", "prod")
+    assert len(reg.links) == 1
+
+
+def test_save_is_atomic_and_leaves_no_temp_file(tmp_path, monkeypatch):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    reg.put_object("Vault", {"vault_id": "v1", "name": "a", "created_at": 1.0})
+    before = p.read_text()
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr("cumulus_vault.ontology.json.dump", boom)
+    with pytest.raises(OSError):
+        reg.put_object("Vault", {"vault_id": "v2", "name": "b", "created_at": 1.0})
+    assert p.read_text() == before
+    assert json.loads(before)["objects"]["Vault"]["v1"]["name"] == "a"
+    assert not (tmp_path / "o.json.tmp").exists()
