@@ -33,6 +33,9 @@ class LineageError(OntologyError):
 PROPERTY_TYPES = frozenset({"str", "int", "float", "bool", "dict", "list"})
 CARDINALITIES = frozenset({"one-to-one", "one-to-many", "many-to-one", "many-to-many"})
 LINEAGE_NODE_KINDS = frozenset({"source", "transformation", "object", "field", "metric", "consumer"})
+FILTER_OPERATORS = frozenset({"eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "contains", "prefix"})
+AGGREGATIONS = frozenset({"sum", "avg", "min", "max", "count"})
+MAX_TRAVERSAL_DEPTH = 6
 
 
 def _check_value_type(name: str, expected_type: str, val: Any, exc: type[OntologyError]) -> None:
@@ -456,20 +459,190 @@ class OntologyRegistry:
             prev_hash = expected_hash
         return True
 
-    def search_objects(self, object_type: str, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-        objs = self.objects.get(object_type, {}).values()
-        if not filters:
-            return list(objs)
-        results = []
-        for obj in objs:
-            match = True
-            for k, v in filters.items():
-                if obj.get(k) != v:
-                    match = False
-                    break
-            if match:
-                results.append(obj)
-        return results
+    def _match_filters(self, object_type: str, obj: dict[str, Any], filters: dict[str, Any]) -> bool:
+        """Evaluate filters against one object.
+
+        A plain value means equality. A dict value maps operators to operands,
+        e.g. {"rotation_age_days": {"gte": 30, "lt": 90}}. Comparisons against
+        a missing or None property never match (except ne / not_in).
+        """
+        props = self.object_types[object_type].properties
+        for key, cond in filters.items():
+            if key not in props:
+                raise SchemaError(f"Unknown property '{key}' for object type '{object_type}' in filter.")
+            val = obj.get(key)
+            ops = cond if isinstance(cond, dict) else {"eq": cond}
+            for op, operand in ops.items():
+                if op not in FILTER_OPERATORS:
+                    raise SchemaError(f"Unknown filter operator '{op}'. Allowed: {sorted(FILTER_OPERATORS)}.")
+                if op == "eq":
+                    ok = val == operand
+                elif op == "ne":
+                    ok = val != operand
+                elif op in ("in", "not_in"):
+                    if not isinstance(operand, (list, tuple, set, frozenset)):
+                        raise SchemaError(f"Operator '{op}' needs a list operand.")
+                    ok = (val in operand) == (op == "in")
+                elif op == "contains":
+                    ok = val is not None and isinstance(val, (str, list, dict)) and operand in val
+                elif op == "prefix":
+                    ok = isinstance(val, str) and isinstance(operand, str) and val.startswith(operand)
+                else:  # gt / gte / lt / lte
+                    if val is None or isinstance(val, bool) or not isinstance(val, (int, float, str)):
+                        ok = False
+                    else:
+                        try:
+                            ok = {"gt": val > operand, "gte": val >= operand,
+                                  "lt": val < operand, "lte": val <= operand}[op]
+                        except TypeError:
+                            raise SchemaError(
+                                f"Cannot compare property '{key}' ({type(val).__name__}) with {type(operand).__name__}.")
+                if not ok:
+                    return False
+        return True
+
+    def search_objects(self, object_type: str, filters: dict[str, Any] | None = None, *,
+                       sort_by: str | None = None, descending: bool = False,
+                       limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+        """Filtered object search with optional ordering and pagination."""
+        if object_type not in self.object_types:
+            raise SchemaError(f"Object type '{object_type}' not registered.")
+        if sort_by is not None and sort_by not in self.object_types[object_type].properties:
+            raise SchemaError(f"Unknown sort property '{sort_by}' for object type '{object_type}'.")
+        if (limit is not None and limit < 0) or offset < 0:
+            raise SchemaError("limit and offset must be non-negative.")
+        objs = list(self.objects.get(object_type, {}).values())
+        results = [o for o in objs if not filters or self._match_filters(object_type, o, filters)]
+        if sort_by is not None:
+            # Missing values sort last regardless of direction; ties keep insertion order.
+            present = [o for o in results if o.get(sort_by) is not None]
+            missing = [o for o in results if o.get(sort_by) is None]
+            present.sort(key=lambda o: o[sort_by], reverse=descending)
+            results = present + missing
+        end = None if limit is None else offset + limit
+        return results[offset:end]
+
+    def _neighbours(self, node: tuple[str, str], link_types: set[str] | None,
+                    direction: str) -> list[tuple[str, tuple[str, str], str]]:
+        out = []
+        for lk in self.links:
+            if link_types and lk["link_type"] not in link_types:
+                continue
+            if direction in ("out", "both") and (lk["source_type"], lk["source_pk"]) == node:
+                out.append((lk["link_type"], (lk["target_type"], lk["target_pk"]), "out"))
+            if direction in ("in", "both") and (lk["target_type"], lk["target_pk"]) == node:
+                out.append((lk["link_type"], (lk["source_type"], lk["source_pk"]), "in"))
+        return out
+
+    def find_paths(self, source_type: str, source_pk: str, target_type: str, target_pk: str, *,
+                   max_depth: int = 3, link_types: list[str] | None = None,
+                   direction: str = "both", max_paths: int = 100) -> list[list[dict[str, Any]]]:
+        """All simple (cycle-free) link paths between two objects, shortest first.
+
+        Each path is a list of hops {link_type, direction, from, to} where
+        from/to are {"type", "pk"}. Depth and result count are bounded so an
+        agent query can never walk the whole graph.
+        """
+        if max_depth < 1 or max_depth > MAX_TRAVERSAL_DEPTH:
+            raise SchemaError(f"max_depth must be between 1 and {MAX_TRAVERSAL_DEPTH}.")
+        if direction not in ("out", "in", "both"):
+            raise SchemaError("direction must be 'out', 'in' or 'both'.")
+        for t, pk in ((source_type, source_pk), (target_type, target_pk)):
+            if self.get_object(t, pk) is None:
+                raise SchemaError(f"Object '{pk}' of type '{t}' not found.")
+        lt_filter = set(link_types) if link_types else None
+        if lt_filter:
+            unknown = lt_filter - set(self.link_types)
+            if unknown:
+                raise SchemaError(f"Unknown link type(s): {sorted(unknown)}.")
+        start, goal = (source_type, str(source_pk)), (target_type, str(target_pk))
+        paths: list[list[dict[str, Any]]] = []
+        # BFS over partial paths yields shortest paths first.
+        frontier: list[tuple[tuple[str, str], list[dict[str, Any]], frozenset]] = [(start, [], frozenset({start}))]
+        for _ in range(max_depth):
+            nxt = []
+            for node, hops, seen in frontier:
+                for lt_name, nb, d in self._neighbours(node, lt_filter, direction):
+                    if nb in seen:
+                        continue
+                    hop = {"link_type": lt_name, "direction": d,
+                           "from": {"type": node[0], "pk": node[1]}, "to": {"type": nb[0], "pk": nb[1]}}
+                    new_hops = hops + [hop]
+                    if nb == goal:
+                        paths.append(new_hops)
+                        if len(paths) >= max_paths:
+                            return paths
+                    else:
+                        nxt.append((nb, new_hops, seen | {nb}))
+            frontier = nxt
+            if not frontier:
+                break
+        return paths
+
+    def aggregate_metric(self, metric_name: str, *, group_by: str | None = None, agg: str = "sum",
+                         filters: dict[str, Any] | None = None) -> dict[Any, Any]:
+        """Group-by aggregation over a governed metric.
+
+        The metric's canonical computation is applied to each (filtered) object
+        of its type, then aggregated with sum/avg/min/max/count.
+        group_by is either a property of the metric's object type, or
+        "link:<LinkType>" to group by the pk of the object linked through that
+        link type (e.g. group KeyVersion metrics per SecretMetadata). Objects
+        without a group value fall into the None bucket. Without group_by the
+        result is {"_all": value}.
+        """
+        if metric_name not in self.metric_definitions:
+            raise OntologyError(f"Metric '{metric_name}' not registered.")
+        if agg not in AGGREGATIONS:
+            raise SchemaError(f"Unknown aggregation '{agg}'. Allowed: {sorted(AGGREGATIONS)}.")
+        m = self.metric_definitions[metric_name]
+        ot = m.object_type
+        key_fn: Callable[[dict[str, Any]], Any]
+        if group_by is None:
+            key_fn = lambda obj: "_all"  # noqa: E731
+        elif group_by.startswith("link:"):
+            lt_name = group_by[5:]
+            lt = self.link_types.get(lt_name)
+            if lt is None:
+                raise SchemaError(f"Link type '{lt_name}' not registered.")
+            if ot not in (lt.source_type, lt.target_type):
+                raise SchemaError(f"Link type '{lt_name}' does not touch object type '{ot}'.")
+            pk_name = self.object_types[ot].primary_key
+            owner: dict[str, str] = {}
+            for lk in self.links:
+                if lk["link_type"] != lt_name:
+                    continue
+                if lt.target_type == ot:
+                    owner.setdefault(lk["target_pk"], lk["source_pk"])
+                else:
+                    owner.setdefault(lk["source_pk"], lk["target_pk"])
+            key_fn = lambda obj: owner.get(str(obj.get(pk_name)))  # noqa: E731
+        else:
+            if group_by not in self.object_types[ot].properties:
+                raise SchemaError(f"Unknown group_by property '{group_by}' for object type '{ot}'.")
+            key_fn = lambda obj: obj.get(group_by)  # noqa: E731
+
+        buckets: dict[Any, list[Any]] = {}
+        for obj in self.search_objects(ot, filters):
+            value = m.expression_fn(obj)
+            buckets.setdefault(key_fn(obj), []).append(value)
+        result: dict[Any, Any] = {}
+        for key, values in buckets.items():
+            if agg == "count":
+                result[key] = len(values)
+                continue
+            nums = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+            if len(nums) != len(values):
+                raise OntologyError(f"Metric '{metric_name}' produced non-numeric values; only 'count' applies.")
+            if agg == "sum":
+                result[key] = sum(nums)
+            elif agg == "avg":
+                result[key] = sum(nums) / len(nums)
+            elif agg == "min":
+                result[key] = min(nums)
+            else:
+                result[key] = max(nums)
+        return result
 
     def traverse_links(self, object_type: str, pk_value: str, link_type_name: str | None = None, depth: int = 1) -> list[dict[str, Any]]:
         """Traverse object graph via links up to given depth."""

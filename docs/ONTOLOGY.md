@@ -23,3 +23,12 @@ Cumulus Vault incorporates a Databricks-style Unity Ontology layer for governing
 - `impact_report(target, max_depth=None)` returns `{node, kind, depth, via, path}` for everything downstream. `impact_analysis(target)` returns just the node names. The analysis is conservative: an object's impact includes every downstream node of its fields, and a field's impact includes the consumers of its whole parent object (but not edges that start from sibling fields).
 - `upstream_lineage(target)` returns provenance: every upstream node with its kind, hop depth and transformation.
 - The seeded domain includes field-level lineage `KeyVersion.rotation_age_days -> rotation_age` and `AccessPolicy.permissions -> access_count`, and both metrics feed the `AI Agents` consumer.
+
+## Query engine
+
+All queries run against the persisted registry state, so results are the same after a reload.
+
+- `search_objects(type, filters, sort_by=, descending=, limit=, offset=)`: a plain filter value means equality. A dict value applies operators: `eq ne gt gte lt lte in not_in contains prefix`, for example `{"rotation_age_days": {"gte": 30, "lt": 90}}`. Unknown properties, unknown operators and comparisons between mismatched types raise `SchemaError`, so an agent cannot probe for fields that do not exist, such as secret values. Missing values sort last.
+- `traverse_links(type, pk, link_type=None, depth=1)`: returns the neighbour objects found within `depth` hops.
+- `find_paths(src_type, src_pk, dst_type, dst_pk, max_depth=3, link_types=None, direction="both", max_paths=100)`: returns every simple multi-hop path, shortest first. Each hop is `{link_type, direction: out|in, from: {type, pk}, to: {type, pk}}`. `max_depth` is limited to 6 (`MAX_TRAVERSAL_DEPTH`) and `max_paths` caps the output.
+- `aggregate_metric(metric, group_by=None, agg="sum", filters=None)`: applies the metric's single canonical computation to each matching object, then aggregates with `sum|avg|min|max|count`. `group_by` can be a property of the metric's object type, or `link:<LinkType>` to group by the linked owner's primary key. For example, `aggregate_metric("rotation_age", group_by="link:SecretMetadata-has-KeyVersion", agg="max")` gives the oldest key age per secret. Objects that are not linked go into the `None` bucket.
