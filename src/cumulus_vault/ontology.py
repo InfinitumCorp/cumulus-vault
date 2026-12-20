@@ -569,6 +569,116 @@ class OntologyRegistry:
         return [self._mask_columns(principal, object_type, o) for o in rows
                 if self.has_permission(principal, object_type, str(o.get(pk_name)), "read")]
 
+    # ------------------------------------------- policy-checked graph/metric reads
+
+    def metric_protected_inputs(self, metric_name: str) -> dict[str, str]:
+        """Policy-protected columns that feed a metric, found through field-level
+        lineage: {"Type.prop": permission}. A principal that cannot see one of
+        these columns must not get the metric either, or the metric would leak it."""
+        out: dict[str, str] = {}
+        for node in self.upstream_lineage(metric_name):
+            name = node["node"]
+            if "." not in name:
+                continue
+            t, prop = name.split(".", 1)
+            perm = self.column_policies.get(t, {}).get(prop)
+            if perm:
+                out[name] = perm
+        return out
+
+    def _metric_row_allowed(self, principal: str, metric_name: str, obj: dict[str, Any]) -> bool:
+        m = self.metric_definitions[metric_name]
+        pk = str(obj.get(self.object_types[m.object_type].primary_key))
+        perms = self.effective_permissions(principal, self.resolve_vault(m.object_type, pk))
+        if "read" not in perms:
+            return False
+        return all(p in perms for p in self.metric_protected_inputs(metric_name).values())
+
+    def secure_compute_metric(self, principal: str, metric_name: str, pk_value: str) -> Any:
+        """compute_metric with row-level read and lineage-derived column checks."""
+        if metric_name not in self.metric_definitions:
+            raise OntologyError(f"Metric '{metric_name}' not registered.")
+        m = self.metric_definitions[metric_name]
+        obj = self.get_object(m.object_type, pk_value)
+        if not obj:
+            raise OntologyError(f"Object '{pk_value}' of type '{m.object_type}' not found for metric computation.")
+        self.authorize(principal, m.object_type, pk_value, "read")
+        if not self._metric_row_allowed(principal, metric_name, obj):
+            cols = ", ".join(sorted(self.metric_protected_inputs(metric_name)))
+            raise PolicyError(f"Metric '{metric_name}' derives from policy-protected column(s) {cols}; access denied.")
+        return m.expression_fn(obj)
+
+    def secure_aggregate_metric(self, principal: str, metric_name: str, *, group_by: str | None = None,
+                                agg: str = "sum", filters: dict[str, Any] | None = None) -> dict[Any, Any]:
+        """aggregate_metric over only the rows the principal may read (and whose
+        protected metric inputs it may see). Filtering or grouping on a protected
+        column needs that permission through a registry role."""
+        if metric_name not in self.metric_definitions:
+            raise OntologyError(f"Metric '{metric_name}' not registered.")
+        ot = self.metric_definitions[metric_name].object_type
+        rules = self.column_policies.get(ot, {})
+        used = set(filters or {})
+        if group_by and not group_by.startswith("link:"):
+            used.add(group_by)
+        global_perms = self.effective_permissions(principal, None)
+        for col in sorted(used & set(rules)):
+            if rules[col] not in global_perms:
+                raise PolicyError(f"Column '{ot}.{col}' is policy-protected; filter/group denied.")
+        return self.aggregate_metric(metric_name, group_by=group_by, agg=agg, filters=filters,
+                                     row_predicate=lambda o: self._metric_row_allowed(principal, metric_name, o))
+
+    def _can_read_node(self, principal: str, node: tuple[str, str]) -> bool:
+        return self.has_permission(principal, node[0], node[1], "read")
+
+    def secure_neighbours(self, principal: str, object_type: str, pk_value: str, *,
+                          link_type: str | None = None, depth: int = 1,
+                          direction: str = "both") -> list[dict[str, Any]]:
+        """Bounded link traversal that never reveals or walks through rows the
+        principal cannot read. Returns [{type, pk, depth, via, object}]."""
+        if depth < 1 or depth > MAX_TRAVERSAL_DEPTH:
+            raise SchemaError(f"depth must be between 1 and {MAX_TRAVERSAL_DEPTH}.")
+        if direction not in ("out", "in", "both"):
+            raise SchemaError("direction must be 'out', 'in' or 'both'.")
+        if link_type is not None and link_type not in self.link_types:
+            raise SchemaError(f"Link type '{link_type}' not registered.")
+        if self.get_object(object_type, pk_value) is None:
+            raise SchemaError(f"Object '{pk_value}' of type '{object_type}' not found.")
+        self.authorize(principal, object_type, pk_value, "read")
+        start = (object_type, str(pk_value))
+        seen = {start}
+        frontier = [start]
+        out: list[dict[str, Any]] = []
+        lt_filter = {link_type} if link_type else None
+        for d in range(1, depth + 1):
+            nxt = []
+            for node in frontier:
+                for lt_name, nb, _dir in self._neighbours(node, lt_filter, direction):
+                    if nb in seen:
+                        continue
+                    seen.add(nb)
+                    if not self._can_read_node(principal, nb):
+                        continue
+                    obj = self.get_object(nb[0], nb[1])
+                    if obj is None:
+                        continue
+                    out.append({"type": nb[0], "pk": nb[1], "depth": d, "via": lt_name,
+                                "object": self._mask_columns(principal, nb[0], obj)})
+                    nxt.append(nb)
+            frontier = nxt
+            if not frontier:
+                break
+        return out
+
+    def secure_find_paths(self, principal: str, source_type: str, source_pk: str, target_type: str,
+                          target_pk: str, **kwargs: Any) -> list[list[dict[str, Any]]]:
+        """find_paths limited to paths whose every node the principal can read."""
+        for t, pk in ((source_type, source_pk), (target_type, target_pk)):
+            if self.get_object(t, pk) is None:
+                raise SchemaError(f"Object '{pk}' of type '{t}' not found.")
+            self.authorize(principal, t, pk, "read")
+        return [path for path in self.find_paths(source_type, source_pk, target_type, target_pk, **kwargs)
+                if all(self._can_read_node(principal, (h["to"]["type"], h["to"]["pk"])) for h in path)]
+
     def _append_audit_log(self, action_name: str, principal: str, object_pk: str, parameters: dict[str, Any]) -> None:
         prev_hash = self.audit_log[-1]["hash"] if self.audit_log else "0" * 64
         entry = {
@@ -718,7 +828,8 @@ class OntologyRegistry:
         return paths
 
     def aggregate_metric(self, metric_name: str, *, group_by: str | None = None, agg: str = "sum",
-                         filters: dict[str, Any] | None = None) -> dict[Any, Any]:
+                         filters: dict[str, Any] | None = None,
+                         row_predicate: Callable[[dict[str, Any]], bool] | None = None) -> dict[Any, Any]:
         """Group-by aggregation over a governed metric.
 
         The metric's canonical computation is applied to each (filtered) object
@@ -762,6 +873,8 @@ class OntologyRegistry:
 
         buckets: dict[Any, list[Any]] = {}
         for obj in self.search_objects(ot, filters):
+            if row_predicate is not None and not row_predicate(obj):
+                continue
             value = m.expression_fn(obj)
             buckets.setdefault(key_fn(obj), []).append(value)
         result: dict[Any, Any] = {}

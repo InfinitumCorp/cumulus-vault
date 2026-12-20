@@ -43,3 +43,22 @@ Policy checks no longer trust principal names. A principal called `admin` gets n
 - **Row-level reads:** `read_object(principal, type, pk)` and `secure_search(principal, type, filters, ...)` return only rows in vaults where the principal holds `read`.
 - **Column-level reads:** `column_policies` (persisted; default `AccessPolicy.permissions` needs `admin`) drops protected columns and lists them under `_masked`. A principal cannot filter or sort on a protected column unless a registry role grants that token. This stops masked values from being inferred through the query engine.
 - **Metric fix:** `access_count` counts distinct valid permission tokens. It previously returned the string length.
+
+## Agent surface (MCP tools + HTTP)
+
+`cumulus_vault.ontology_agent` exposes the ontology to AI agents. It has no third-party dependencies.
+
+- **Tools** (`OntologyAgentSurface.list_tools()`) are MCP-style descriptors `{name, description, inputSchema}`: `ontology_describe`, `ontology_get_object`, `ontology_search`, `ontology_neighbours`, `ontology_find_paths`, `ontology_metric`, `ontology_aggregate`, `ontology_lineage`, `ontology_action` and `ontology_audit`. Arguments are checked against the schema before any call: required fields, types, enums, min/max, and no unknown arguments.
+- **Every call runs as a principal** through the policy-checked registry methods (`read_object`, `secure_search`, `secure_neighbours`, `secure_find_paths`, `secure_compute_metric`, `secure_aggregate_metric`, `execute_action`):
+  - Traversal and paths never reveal or pass through rows the caller cannot read.
+  - Metrics are column-guarded through field-level lineage. `access_count` derives from the admin-only `AccessPolicy.permissions` column (see `metric_protected_inputs()`), so it is denied to non-admins, and aggregation leaves out those rows.
+  - Aggregates only include readable rows.
+  - `ontology_action` defaults to `dry_run=true`. An agent must send `"dry_run": false` to commit, and every commit is written to the hash-chained audit log.
+  - `ontology_audit` needs a registry role that includes `read` (for example `auditor`).
+- **HTTP** (`create_server(registry, tokens, host="127.0.0.1", port=0)`) is a `ThreadingHTTPServer`. Every route needs `Authorization: Bearer <token>`. Tokens must be at least 16 characters, map to a principal, and are held only as SHA-256 digests, compared in constant time. Requests are not logged.
+  - `GET /v1/ontology/tools`: list the tool descriptors.
+  - `GET /v1/ontology/schema`: the result of `ontology_describe`.
+  - `POST /v1/ontology/tools/<tool>`: the JSON body is the tool's arguments. Returns `{"result": ...}`, or `{"error"}` with status 400, 401, 403, 404, 413 or 415.
+  - `POST /v1/ontology/mcp`: MCP JSON-RPC 2.0 with `initialize`, `ping`, `tools/list` and `tools/call`. A policy denial comes back as `isError: true`. Notifications get a 202 response.
+- Bodies must be `application/json` and at most 64 KiB. Search `limit` is capped at 200 and traversal depth at 6.
+- **Extending:** add a descriptor to `TOOLS` and a `_t_<suffix>` method on `OntologyAgentSurface`, and keep all data access inside a `secure_*` registry method.
