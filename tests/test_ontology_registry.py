@@ -12,6 +12,7 @@ def test_metrics_and_actions_survive_reload(tmp_path):
     p = tmp_path / "o.json"
     reg = OntologyRegistry(p)
     reg.put_object("KeyVersion", {"key_id": "k1", "rotation_age_days": 30, "algorithm": "inf512"})
+    reg.grant_role("admin", "ontology_admin")  # role bindings must also survive reload
     reg2 = OntologyRegistry(p)
     assert reg2.compute_metric("rotation_age", "k1") == 30
     res = reg2.execute_action("rotate_key_metadata", "admin", "k1", {"new_age": 0})

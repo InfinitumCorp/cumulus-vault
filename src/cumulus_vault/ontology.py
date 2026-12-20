@@ -36,6 +36,24 @@ LINEAGE_NODE_KINDS = frozenset({"source", "transformation", "object", "field", "
 FILTER_OPERATORS = frozenset({"eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "contains", "prefix"})
 AGGREGATIONS = frozenset({"sum", "avg", "min", "max", "count"})
 MAX_TRAVERSAL_DEPTH = 6
+# Permission tokens an AccessPolicy may hold for the vault it governs.
+# "admin" implies every other token on that vault.
+PERMISSION_TOKENS = frozenset({"read", "rotate", "grant", "revoke", "admin"})
+# Registry-wide roles (RBAC). Role grants apply to every vault and to objects
+# that are not attached to any vault yet.
+ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
+    "ontology_admin": PERMISSION_TOKENS,
+    "key_operator": frozenset({"read", "rotate"}),
+    "access_admin": frozenset({"read", "grant", "revoke"}),
+    "auditor": frozenset({"read"}),
+}
+
+
+def parse_permissions(raw: Any) -> set[str]:
+    """Split an AccessPolicy permissions string ("read, rotate") into tokens."""
+    if not isinstance(raw, str):
+        return set()
+    return {t for t in raw.replace(",", " ").split() if t}
 
 
 def _check_value_type(name: str, expected_type: str, val: Any, exc: type[OntologyError]) -> None:
@@ -111,6 +129,9 @@ class ActionType:
     preconditions: list[Callable[[dict[str, Any], dict[str, Any]], bool]] = field(default_factory=list)
     policy_checks: list[Callable[[dict[str, Any], dict[str, Any], str], bool]] = field(default_factory=list)
     executor: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None
+    # Permission token the principal must hold on the target's vault (ABAC via
+    # AccessPolicy objects) or through a registry role (RBAC). None = no check.
+    required_permission: str | None = None
 
 
 class OntologyRegistry:
@@ -128,6 +149,9 @@ class OntologyRegistry:
         self.lineage_edges: list[dict[str, Any]] = []  # list of {upstream, transformation, downstream}
         self.audit_log: list[dict[str, Any]] = []  # append-only hash-chained audit log
         self.schema_history: list[dict[str, Any]] = []  # recorded object-type version changes
+        self.role_bindings: dict[str, list[str]] = {}  # principal -> registry roles (RBAC)
+        # object_type -> {property: permission token needed to see it} (column-level policy)
+        self.column_policies: dict[str, dict[str, str]] = {"AccessPolicy": {"permissions": "admin"}}
 
         if self.persistence_path and self.persistence_path.exists():
             self.load()
@@ -418,6 +442,8 @@ class OntologyRegistry:
                 raise PolicyError(f"Precondition failed for action '{action_name}'.")
 
         # Check policies (RBAC/ABAC)
+        if at.required_permission:
+            self.authorize(principal, at.object_type, object_pk, at.required_permission)
         for pol in at.policy_checks:
             if not pol(obj, parameters, principal):
                 raise PolicyError(f"Policy access denied for principal '{principal}' on action '{action_name}'.")
@@ -430,6 +456,228 @@ class OntologyRegistry:
             self._append_audit_log(action_name, principal, object_pk, parameters)
 
         return result_preview
+
+    # ----------------------------------------------------------- policies
+
+    def grant_role(self, principal: str, role: str, *, granted_by: str = "system") -> None:
+        """Bind a registry role to a principal (RBAC). Recorded in the audit log."""
+        if not principal or not isinstance(principal, str):
+            raise PolicyError("Principal must be a non-empty string.")
+        if role not in ROLE_PERMISSIONS:
+            raise PolicyError(f"Unknown role '{role}'.")
+        roles = self.role_bindings.setdefault(principal, [])
+        if role in roles:
+            return
+        roles.append(role)
+        roles.sort()
+        self._append_audit_log("grant_role", granted_by, principal, {"role": role})
+
+    def revoke_role(self, principal: str, role: str, *, revoked_by: str = "system") -> None:
+        roles = self.role_bindings.get(principal, [])
+        if role not in roles:
+            return
+        roles.remove(role)
+        if not roles:
+            del self.role_bindings[principal]
+        self._append_audit_log("revoke_role", revoked_by, principal, {"role": role})
+
+    def _linked(self, link_type: str, *, source_pk: str | None = None, target_pk: str | None = None) -> list[str]:
+        if source_pk is not None:
+            return [lk["target_pk"] for lk in self.links
+                    if lk["link_type"] == link_type and lk["source_pk"] == str(source_pk)]
+        return [lk["source_pk"] for lk in self.links
+                if lk["link_type"] == link_type and lk["target_pk"] == str(target_pk)]
+
+    def resolve_vault(self, object_type: str, pk_value: str) -> str | None:
+        """Find the Vault an object belongs to (row-level policy scope)."""
+        pk = str(pk_value)
+        if object_type == "Vault":
+            return pk if pk in self.objects.get("Vault", {}) else None
+        if object_type == "AccessPolicy":
+            vaults = self._linked("AccessPolicy-governs-Vault", source_pk=pk)
+            return vaults[0] if vaults else None
+        if object_type == "KeyVersion":
+            secrets = self._linked("SecretMetadata-has-KeyVersion", target_pk=pk)
+            return self.resolve_vault("SecretMetadata", secrets[0]) if secrets else None
+        if object_type == "SecretMetadata":
+            vaults = self._linked("Vault-contains-SecretMetadata", target_pk=pk)
+            return vaults[0] if vaults else None
+        return None
+
+    def effective_permissions(self, principal: str, vault_id: str | None) -> set[str]:
+        """Union of registry-role permissions and AccessPolicy grants on the vault."""
+        perms: set[str] = set()
+        for role in self.role_bindings.get(principal, []):
+            perms |= ROLE_PERMISSIONS.get(role, frozenset())
+        if vault_id is not None:
+            for pid in self._linked("AccessPolicy-governs-Vault", target_pk=vault_id):
+                pol = self.objects.get("AccessPolicy", {}).get(pid)
+                if pol and pol.get("principal") == principal:
+                    perms |= parse_permissions(pol.get("permissions")) & PERMISSION_TOKENS
+        if "admin" in perms:
+            perms |= PERMISSION_TOKENS
+        return perms
+
+    def has_permission(self, principal: str, object_type: str, pk_value: str, permission: str) -> bool:
+        if permission not in PERMISSION_TOKENS:
+            raise PolicyError(f"Unknown permission '{permission}'.")
+        return permission in self.effective_permissions(principal, self.resolve_vault(object_type, pk_value))
+
+    def authorize(self, principal: str, object_type: str, pk_value: str, permission: str) -> None:
+        if not self.has_permission(principal, object_type, pk_value, permission):
+            raise PolicyError(
+                f"Policy access denied: principal '{principal}' lacks '{permission}' on {object_type} '{pk_value}'.")
+
+    def _mask_columns(self, principal: str, object_type: str, obj: dict[str, Any]) -> dict[str, Any]:
+        rules = self.column_policies.get(object_type, {})
+        if not rules:
+            return dict(obj)
+        pk = str(obj.get(self.object_types[object_type].primary_key))
+        perms = self.effective_permissions(principal, self.resolve_vault(object_type, pk))
+        out = {k: v for k, v in obj.items() if k not in rules or rules[k] in perms}
+        masked = sorted(k for k in obj if k in rules and rules[k] not in perms)
+        if masked:
+            out["_masked"] = masked
+        return out
+
+    def read_object(self, principal: str, object_type: str, pk_value: str) -> dict[str, Any] | None:
+        """Policy-checked read: needs 'read' on the object's vault; hides masked columns."""
+        obj = self.get_object(object_type, pk_value)
+        if obj is None:
+            return None
+        self.authorize(principal, object_type, pk_value, "read")
+        return self._mask_columns(principal, object_type, obj)
+
+    def secure_search(self, principal: str, object_type: str, filters: dict[str, Any] | None = None,
+                      **kwargs: Any) -> list[dict[str, Any]]:
+        """search_objects with row-level (vault 'read') and column-level policy applied.
+
+        Filtering or sorting on a column the principal cannot see is rejected for
+        every row, so masked values cannot be inferred through the query engine.
+        """
+        rules = self.column_policies.get(object_type, {})
+        if rules:
+            used = set(filters or {})
+            if kwargs.get("sort_by"):
+                used.add(kwargs["sort_by"])
+            global_perms = self.effective_permissions(principal, None)  # registry roles only
+            for col in sorted(used & set(rules)):
+                if rules[col] not in global_perms:
+                    raise PolicyError(f"Column '{object_type}.{col}' is policy-protected; filter/sort denied.")
+        pk_name = self.object_types[object_type].primary_key if object_type in self.object_types else None
+        rows = self.search_objects(object_type, filters, **kwargs)
+        return [self._mask_columns(principal, object_type, o) for o in rows
+                if self.has_permission(principal, object_type, str(o.get(pk_name)), "read")]
+
+    # ------------------------------------------- policy-checked graph/metric reads
+
+    def metric_protected_inputs(self, metric_name: str) -> dict[str, str]:
+        """Policy-protected columns that feed a metric, found through field-level
+        lineage: {"Type.prop": permission}. A principal that cannot see one of
+        these columns must not get the metric either, or the metric would leak it."""
+        out: dict[str, str] = {}
+        for node in self.upstream_lineage(metric_name):
+            name = node["node"]
+            if "." not in name:
+                continue
+            t, prop = name.split(".", 1)
+            perm = self.column_policies.get(t, {}).get(prop)
+            if perm:
+                out[name] = perm
+        return out
+
+    def _metric_row_allowed(self, principal: str, metric_name: str, obj: dict[str, Any]) -> bool:
+        m = self.metric_definitions[metric_name]
+        pk = str(obj.get(self.object_types[m.object_type].primary_key))
+        perms = self.effective_permissions(principal, self.resolve_vault(m.object_type, pk))
+        if "read" not in perms:
+            return False
+        return all(p in perms for p in self.metric_protected_inputs(metric_name).values())
+
+    def secure_compute_metric(self, principal: str, metric_name: str, pk_value: str) -> Any:
+        """compute_metric with row-level read and lineage-derived column checks."""
+        if metric_name not in self.metric_definitions:
+            raise OntologyError(f"Metric '{metric_name}' not registered.")
+        m = self.metric_definitions[metric_name]
+        obj = self.get_object(m.object_type, pk_value)
+        if not obj:
+            raise OntologyError(f"Object '{pk_value}' of type '{m.object_type}' not found for metric computation.")
+        self.authorize(principal, m.object_type, pk_value, "read")
+        if not self._metric_row_allowed(principal, metric_name, obj):
+            cols = ", ".join(sorted(self.metric_protected_inputs(metric_name)))
+            raise PolicyError(f"Metric '{metric_name}' derives from policy-protected column(s) {cols}; access denied.")
+        return m.expression_fn(obj)
+
+    def secure_aggregate_metric(self, principal: str, metric_name: str, *, group_by: str | None = None,
+                                agg: str = "sum", filters: dict[str, Any] | None = None) -> dict[Any, Any]:
+        """aggregate_metric over only the rows the principal may read (and whose
+        protected metric inputs it may see). Filtering or grouping on a protected
+        column needs that permission through a registry role."""
+        if metric_name not in self.metric_definitions:
+            raise OntologyError(f"Metric '{metric_name}' not registered.")
+        ot = self.metric_definitions[metric_name].object_type
+        rules = self.column_policies.get(ot, {})
+        used = set(filters or {})
+        if group_by and not group_by.startswith("link:"):
+            used.add(group_by)
+        global_perms = self.effective_permissions(principal, None)
+        for col in sorted(used & set(rules)):
+            if rules[col] not in global_perms:
+                raise PolicyError(f"Column '{ot}.{col}' is policy-protected; filter/group denied.")
+        return self.aggregate_metric(metric_name, group_by=group_by, agg=agg, filters=filters,
+                                     row_predicate=lambda o: self._metric_row_allowed(principal, metric_name, o))
+
+    def _can_read_node(self, principal: str, node: tuple[str, str]) -> bool:
+        return self.has_permission(principal, node[0], node[1], "read")
+
+    def secure_neighbours(self, principal: str, object_type: str, pk_value: str, *,
+                          link_type: str | None = None, depth: int = 1,
+                          direction: str = "both") -> list[dict[str, Any]]:
+        """Bounded link traversal that never reveals or walks through rows the
+        principal cannot read. Returns [{type, pk, depth, via, object}]."""
+        if depth < 1 or depth > MAX_TRAVERSAL_DEPTH:
+            raise SchemaError(f"depth must be between 1 and {MAX_TRAVERSAL_DEPTH}.")
+        if direction not in ("out", "in", "both"):
+            raise SchemaError("direction must be 'out', 'in' or 'both'.")
+        if link_type is not None and link_type not in self.link_types:
+            raise SchemaError(f"Link type '{link_type}' not registered.")
+        if self.get_object(object_type, pk_value) is None:
+            raise SchemaError(f"Object '{pk_value}' of type '{object_type}' not found.")
+        self.authorize(principal, object_type, pk_value, "read")
+        start = (object_type, str(pk_value))
+        seen = {start}
+        frontier = [start]
+        out: list[dict[str, Any]] = []
+        lt_filter = {link_type} if link_type else None
+        for d in range(1, depth + 1):
+            nxt = []
+            for node in frontier:
+                for lt_name, nb, _dir in self._neighbours(node, lt_filter, direction):
+                    if nb in seen:
+                        continue
+                    seen.add(nb)
+                    if not self._can_read_node(principal, nb):
+                        continue
+                    obj = self.get_object(nb[0], nb[1])
+                    if obj is None:
+                        continue
+                    out.append({"type": nb[0], "pk": nb[1], "depth": d, "via": lt_name,
+                                "object": self._mask_columns(principal, nb[0], obj)})
+                    nxt.append(nb)
+            frontier = nxt
+            if not frontier:
+                break
+        return out
+
+    def secure_find_paths(self, principal: str, source_type: str, source_pk: str, target_type: str,
+                          target_pk: str, **kwargs: Any) -> list[list[dict[str, Any]]]:
+        """find_paths limited to paths whose every node the principal can read."""
+        for t, pk in ((source_type, source_pk), (target_type, target_pk)):
+            if self.get_object(t, pk) is None:
+                raise SchemaError(f"Object '{pk}' of type '{t}' not found.")
+            self.authorize(principal, t, pk, "read")
+        return [path for path in self.find_paths(source_type, source_pk, target_type, target_pk, **kwargs)
+                if all(self._can_read_node(principal, (h["to"]["type"], h["to"]["pk"])) for h in path)]
 
     def _append_audit_log(self, action_name: str, principal: str, object_pk: str, parameters: dict[str, Any]) -> None:
         prev_hash = self.audit_log[-1]["hash"] if self.audit_log else "0" * 64
@@ -580,7 +828,8 @@ class OntologyRegistry:
         return paths
 
     def aggregate_metric(self, metric_name: str, *, group_by: str | None = None, agg: str = "sum",
-                         filters: dict[str, Any] | None = None) -> dict[Any, Any]:
+                         filters: dict[str, Any] | None = None,
+                         row_predicate: Callable[[dict[str, Any]], bool] | None = None) -> dict[Any, Any]:
         """Group-by aggregation over a governed metric.
 
         The metric's canonical computation is applied to each (filtered) object
@@ -624,6 +873,8 @@ class OntologyRegistry:
 
         buckets: dict[Any, list[Any]] = {}
         for obj in self.search_objects(ot, filters):
+            if row_predicate is not None and not row_predicate(obj):
+                continue
             value = m.expression_fn(obj)
             buckets.setdefault(key_fn(obj), []).append(value)
         result: dict[Any, Any] = {}
@@ -715,21 +966,29 @@ class OntologyRegistry:
         """Bind the built-in metrics and actions. They hold callables, so they
         are not stored in the JSON file and must be re-bound after every load."""
         self.register_metric(MetricDefinition("rotation_age", "KeyVersion", "Age of key version in days", lambda obj: obj.get("rotation_age_days", 0)))
-        self.register_metric(MetricDefinition("access_count", "AccessPolicy", "Access permission scope count", lambda obj: len(obj.get("permissions", ""))))
+        self.register_metric(MetricDefinition("access_count", "AccessPolicy", "Access permission scope count", lambda obj: len(parse_permissions(obj.get("permissions")) & PERMISSION_TOKENS)))
 
         self.register_action(ActionType("rotate_key_metadata", "KeyVersion", {"new_age": "int"},
             preconditions=[lambda obj, params: params["new_age"] >= 0],
-            policy_checks=[lambda obj, params, principal: principal.startswith("admin")],
-            executor=lambda obj, params: obj.update({"rotation_age_days": params["new_age"]})
+            executor=lambda obj, params: obj.update({"rotation_age_days": params["new_age"]}),
+            required_permission="rotate",
         ))
         self.register_action(ActionType("grant_access", "AccessPolicy", {"new_perms": "str"},
-            policy_checks=[lambda obj, params, principal: "admin" in principal],
-            executor=lambda obj, params: obj.update({"permissions": params["new_perms"]})
+            preconditions=[lambda obj, params: bool(parse_permissions(params["new_perms"]))
+                           and parse_permissions(params["new_perms"]) <= PERMISSION_TOKENS],
+            policy_checks=[self._no_privilege_escalation],
+            executor=lambda obj, params: obj.update({"permissions": ",".join(sorted(parse_permissions(params["new_perms"])))}),
+            required_permission="grant",
         ))
         self.register_action(ActionType("revoke_access", "AccessPolicy", {},
-            policy_checks=[lambda obj, params, principal: "admin" in principal],
-            executor=lambda obj, params: obj.update({"permissions": ""})
+            executor=lambda obj, params: obj.update({"permissions": ""}),
+            required_permission="revoke",
         ))
+
+    def _no_privilege_escalation(self, obj: dict[str, Any], params: dict[str, Any], principal: str) -> bool:
+        """ABAC: a grantor may only hand out tokens they hold on the same vault."""
+        vault = self.resolve_vault("AccessPolicy", str(obj.get("policy_id")))
+        return parse_permissions(params["new_perms"]) <= self.effective_permissions(principal, vault)
 
     def save(self) -> None:
         if not self.persistence_path:
@@ -742,6 +1001,8 @@ class OntologyRegistry:
             "lineage_edges": self.lineage_edges,
             "audit_log": self.audit_log,
             "schema_history": self.schema_history,
+            "role_bindings": self.role_bindings,
+            "column_policies": self.column_policies,
         }
         self.persistence_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.persistence_path.with_name(self.persistence_path.name + ".tmp")
@@ -785,6 +1046,9 @@ class OntologyRegistry:
         self.lineage_edges = data.get("lineage_edges", [])
         self.audit_log = data.get("audit_log", [])
         self.schema_history = data.get("schema_history", [])
+        self.role_bindings = {k: list(v) for k, v in data.get("role_bindings", {}).items()}
+        if "column_policies" in data:
+            self.column_policies = data["column_policies"]
         if not self.object_types:
             self._seed_default_domain()
         else:
