@@ -32,6 +32,10 @@ class LineageError(OntologyError):
 
 PROPERTY_TYPES = frozenset({"str", "int", "float", "bool", "dict", "list"})
 CARDINALITIES = frozenset({"one-to-one", "one-to-many", "many-to-one", "many-to-many"})
+LINEAGE_NODE_KINDS = frozenset({"source", "transformation", "object", "field", "metric", "consumer"})
+FILTER_OPERATORS = frozenset({"eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "contains", "prefix"})
+AGGREGATIONS = frozenset({"sum", "avg", "min", "max", "count"})
+MAX_TRAVERSAL_DEPTH = 6
 
 
 def _check_value_type(name: str, expected_type: str, val: Any, exc: type[OntologyError]) -> None:
@@ -247,27 +251,149 @@ class OntologyRegistry:
         self.save()
         return link_record
 
-    def add_lineage(self, upstream: str, transformation: str, downstream: str) -> dict[str, str]:
-        edge = {"upstream": upstream, "transformation": transformation, "downstream": downstream}
+    # ------------------------------------------------------------------ lineage
+
+    def _lineage_node_kind(self, ref: str, explicit: str | None, default: str) -> str:
+        """Classify a lineage node and validate ontology references.
+
+        * a registered object type name             -> "object"
+        * "<ObjectType>.<property>" of a registered type -> "field"
+          (an undeclared property is rejected, which catches typos)
+        * a registered metric name                   -> "metric"
+        * anything else is external: ``default`` ("source" upstream,
+          "consumer" downstream) unless ``explicit`` says otherwise.
+        """
+        if not isinstance(ref, str) or not ref.strip():
+            raise LineageError("Lineage node names must be non-empty strings.")
+        if explicit is not None and explicit not in LINEAGE_NODE_KINDS:
+            raise LineageError(f"Unknown lineage node kind '{explicit}'.")
+        if ref in self.object_types:
+            inferred = "object"
+        elif "." in ref and ref.split(".", 1)[0] in self.object_types:
+            type_name, prop = ref.split(".", 1)
+            if prop not in self.object_types[type_name].properties:
+                raise LineageError(f"'{prop}' is not a declared property of '{type_name}'.")
+            inferred = "field"
+        elif ref in self.metric_definitions:
+            inferred = "metric"
+        else:
+            return explicit or default
+        if explicit is not None and explicit != inferred:
+            raise LineageError(f"'{ref}' is an ontology {inferred}, not a {explicit}.")
+        return inferred
+
+    def _raw_downstream(self, start: str) -> set[str]:
+        seen: set[str] = set()
+        queue = [start]
+        while queue:
+            cur = queue.pop(0)
+            for edge in self.lineage_edges:
+                if edge["upstream"] == cur and edge["downstream"] not in seen:
+                    seen.add(edge["downstream"])
+                    queue.append(edge["downstream"])
+        return seen
+
+    def add_lineage(self, upstream: str, transformation: str, downstream: str, *,
+                    upstream_kind: str | None = None, downstream_kind: str | None = None,
+                    recorded_by: str | None = None) -> dict[str, Any]:
+        """Record a provenance edge upstream -[transformation]-> downstream.
+
+        Nodes may be objects ("Vault"), fields ("KeyVersion.rotation_age_days"),
+        metrics ("rotation_age"), external sources or downstream consumers
+        such as agents. The edge carries an audit timestamp. Re-adding an
+        identical edge is idempotent; an edge that would close a cycle is
+        rejected so the lineage graph stays a DAG.
+        """
+        if not isinstance(transformation, str) or not transformation.strip():
+            raise LineageError("Lineage transformation must be a non-empty string.")
+        up_kind = self._lineage_node_kind(upstream, upstream_kind, "source")
+        down_kind = self._lineage_node_kind(downstream, downstream_kind, "consumer")
+        if upstream == downstream:
+            raise LineageError(f"Lineage self-loop on '{upstream}'.")
+        for edge in self.lineage_edges:
+            if (edge["upstream"], edge["transformation"], edge["downstream"]) == (upstream, transformation, downstream):
+                return edge
+        if upstream in self._raw_downstream(downstream):
+            raise LineageError(f"Lineage edge {upstream} -> {downstream} would create a cycle.")
+        edge: dict[str, Any] = {
+            "upstream": upstream,
+            "transformation": transformation,
+            "downstream": downstream,
+            "upstream_kind": up_kind,
+            "downstream_kind": down_kind,
+            "timestamp": time.time(),
+        }
+        if recorded_by:
+            edge["recorded_by"] = recorded_by
         self.lineage_edges.append(edge)
         self.save()
         return edge
 
+    def add_field_lineage(self, source_type: str, source_field: str, transformation: str,
+                          target_type: str, target_field: str, *, recorded_by: str | None = None) -> dict[str, Any]:
+        """Column-level lineage between two declared ontology properties."""
+        up, down = f"{source_type}.{source_field}", f"{target_type}.{target_field}"
+        return self.add_lineage(up, transformation, down, upstream_kind="field",
+                                downstream_kind="field", recorded_by=recorded_by)
+
+    def _lineage_start_nodes(self, target: str) -> list[str]:
+        """Changing an object changes all its fields; changing a field changes
+        whatever consumes its whole parent object."""
+        starts = [target]
+        if target in self.object_types:
+            prefix = target + "."
+            for edge in self.lineage_edges:
+                if edge["upstream"].startswith(prefix) and edge["upstream"] not in starts:
+                    starts.append(edge["upstream"])
+        elif "." in target and target.split(".", 1)[0] in self.object_types:
+            starts.append(target.split(".", 1)[0])
+        return starts
+
+    def impact_report(self, target: str, max_depth: int | None = None) -> list[dict[str, Any]]:
+        """Breadth-first impact analysis with kind, hop depth and the
+        transformation that carried the dependency, for every downstream node."""
+        if max_depth is not None and max_depth < 1:
+            return []
+        starts = self._lineage_start_nodes(target)
+        visited = set(starts)
+        queue = [(s, 0, [s]) for s in starts]
+        report: list[dict[str, Any]] = []
+        while queue:
+            current, depth, path = queue.pop(0)
+            if max_depth is not None and depth >= max_depth:
+                continue
+            for edge in self.lineage_edges:
+                if edge["upstream"] != current:
+                    continue
+                ds = edge["downstream"]
+                if ds in visited:
+                    continue
+                visited.add(ds)
+                kind = edge.get("downstream_kind") or self._lineage_node_kind(ds, None, "consumer")
+                report.append({"node": ds, "kind": kind, "depth": depth + 1,
+                               "via": edge["transformation"], "path": path + [ds]})
+                queue.append((ds, depth + 1, path + [ds]))
+        return report
+
     def impact_analysis(self, target: str) -> list[str]:
         """Given an upstream object or field, list all downstream consumers/objects/metrics."""
-        impacted = []
-        queue = [target]
-        visited = set(queue)
+        return [r["node"] for r in self.impact_report(target)]
+
+    def upstream_lineage(self, target: str) -> list[dict[str, Any]]:
+        """Provenance: every upstream node (with the transformation) that feeds target."""
+        visited = {target}
+        queue = [(target, 0)]
+        out: list[dict[str, Any]] = []
         while queue:
-            current = queue.pop(0)
+            current, depth = queue.pop(0)
             for edge in self.lineage_edges:
-                if edge["upstream"] == current:
-                    ds = edge["downstream"]
-                    if ds not in visited:
-                        visited.add(ds)
-                        impacted.append(ds)
-                        queue.append(ds)
-        return impacted
+                if edge["downstream"] == current and edge["upstream"] not in visited:
+                    up = edge["upstream"]
+                    visited.add(up)
+                    kind = edge.get("upstream_kind") or self._lineage_node_kind(up, None, "source")
+                    out.append({"node": up, "kind": kind, "depth": depth + 1, "via": edge["transformation"]})
+                    queue.append((up, depth + 1))
+        return out
 
     def execute_action(self, action_name: str, principal: str, object_pk: str, parameters: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
         if action_name not in self.action_types:
@@ -333,20 +459,190 @@ class OntologyRegistry:
             prev_hash = expected_hash
         return True
 
-    def search_objects(self, object_type: str, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-        objs = self.objects.get(object_type, {}).values()
-        if not filters:
-            return list(objs)
-        results = []
-        for obj in objs:
-            match = True
-            for k, v in filters.items():
-                if obj.get(k) != v:
-                    match = False
-                    break
-            if match:
-                results.append(obj)
-        return results
+    def _match_filters(self, object_type: str, obj: dict[str, Any], filters: dict[str, Any]) -> bool:
+        """Evaluate filters against one object.
+
+        A plain value means equality. A dict value maps operators to operands,
+        e.g. {"rotation_age_days": {"gte": 30, "lt": 90}}. Comparisons against
+        a missing or None property never match (except ne / not_in).
+        """
+        props = self.object_types[object_type].properties
+        for key, cond in filters.items():
+            if key not in props:
+                raise SchemaError(f"Unknown property '{key}' for object type '{object_type}' in filter.")
+            val = obj.get(key)
+            ops = cond if isinstance(cond, dict) else {"eq": cond}
+            for op, operand in ops.items():
+                if op not in FILTER_OPERATORS:
+                    raise SchemaError(f"Unknown filter operator '{op}'. Allowed: {sorted(FILTER_OPERATORS)}.")
+                if op == "eq":
+                    ok = val == operand
+                elif op == "ne":
+                    ok = val != operand
+                elif op in ("in", "not_in"):
+                    if not isinstance(operand, (list, tuple, set, frozenset)):
+                        raise SchemaError(f"Operator '{op}' needs a list operand.")
+                    ok = (val in operand) == (op == "in")
+                elif op == "contains":
+                    ok = val is not None and isinstance(val, (str, list, dict)) and operand in val
+                elif op == "prefix":
+                    ok = isinstance(val, str) and isinstance(operand, str) and val.startswith(operand)
+                else:  # gt / gte / lt / lte
+                    if val is None or isinstance(val, bool) or not isinstance(val, (int, float, str)):
+                        ok = False
+                    else:
+                        try:
+                            ok = {"gt": val > operand, "gte": val >= operand,
+                                  "lt": val < operand, "lte": val <= operand}[op]
+                        except TypeError:
+                            raise SchemaError(
+                                f"Cannot compare property '{key}' ({type(val).__name__}) with {type(operand).__name__}.")
+                if not ok:
+                    return False
+        return True
+
+    def search_objects(self, object_type: str, filters: dict[str, Any] | None = None, *,
+                       sort_by: str | None = None, descending: bool = False,
+                       limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+        """Filtered object search with optional ordering and pagination."""
+        if object_type not in self.object_types:
+            raise SchemaError(f"Object type '{object_type}' not registered.")
+        if sort_by is not None and sort_by not in self.object_types[object_type].properties:
+            raise SchemaError(f"Unknown sort property '{sort_by}' for object type '{object_type}'.")
+        if (limit is not None and limit < 0) or offset < 0:
+            raise SchemaError("limit and offset must be non-negative.")
+        objs = list(self.objects.get(object_type, {}).values())
+        results = [o for o in objs if not filters or self._match_filters(object_type, o, filters)]
+        if sort_by is not None:
+            # Missing values sort last regardless of direction; ties keep insertion order.
+            present = [o for o in results if o.get(sort_by) is not None]
+            missing = [o for o in results if o.get(sort_by) is None]
+            present.sort(key=lambda o: o[sort_by], reverse=descending)
+            results = present + missing
+        end = None if limit is None else offset + limit
+        return results[offset:end]
+
+    def _neighbours(self, node: tuple[str, str], link_types: set[str] | None,
+                    direction: str) -> list[tuple[str, tuple[str, str], str]]:
+        out = []
+        for lk in self.links:
+            if link_types and lk["link_type"] not in link_types:
+                continue
+            if direction in ("out", "both") and (lk["source_type"], lk["source_pk"]) == node:
+                out.append((lk["link_type"], (lk["target_type"], lk["target_pk"]), "out"))
+            if direction in ("in", "both") and (lk["target_type"], lk["target_pk"]) == node:
+                out.append((lk["link_type"], (lk["source_type"], lk["source_pk"]), "in"))
+        return out
+
+    def find_paths(self, source_type: str, source_pk: str, target_type: str, target_pk: str, *,
+                   max_depth: int = 3, link_types: list[str] | None = None,
+                   direction: str = "both", max_paths: int = 100) -> list[list[dict[str, Any]]]:
+        """All simple (cycle-free) link paths between two objects, shortest first.
+
+        Each path is a list of hops {link_type, direction, from, to} where
+        from/to are {"type", "pk"}. Depth and result count are bounded so an
+        agent query can never walk the whole graph.
+        """
+        if max_depth < 1 or max_depth > MAX_TRAVERSAL_DEPTH:
+            raise SchemaError(f"max_depth must be between 1 and {MAX_TRAVERSAL_DEPTH}.")
+        if direction not in ("out", "in", "both"):
+            raise SchemaError("direction must be 'out', 'in' or 'both'.")
+        for t, pk in ((source_type, source_pk), (target_type, target_pk)):
+            if self.get_object(t, pk) is None:
+                raise SchemaError(f"Object '{pk}' of type '{t}' not found.")
+        lt_filter = set(link_types) if link_types else None
+        if lt_filter:
+            unknown = lt_filter - set(self.link_types)
+            if unknown:
+                raise SchemaError(f"Unknown link type(s): {sorted(unknown)}.")
+        start, goal = (source_type, str(source_pk)), (target_type, str(target_pk))
+        paths: list[list[dict[str, Any]]] = []
+        # BFS over partial paths yields shortest paths first.
+        frontier: list[tuple[tuple[str, str], list[dict[str, Any]], frozenset]] = [(start, [], frozenset({start}))]
+        for _ in range(max_depth):
+            nxt = []
+            for node, hops, seen in frontier:
+                for lt_name, nb, d in self._neighbours(node, lt_filter, direction):
+                    if nb in seen:
+                        continue
+                    hop = {"link_type": lt_name, "direction": d,
+                           "from": {"type": node[0], "pk": node[1]}, "to": {"type": nb[0], "pk": nb[1]}}
+                    new_hops = hops + [hop]
+                    if nb == goal:
+                        paths.append(new_hops)
+                        if len(paths) >= max_paths:
+                            return paths
+                    else:
+                        nxt.append((nb, new_hops, seen | {nb}))
+            frontier = nxt
+            if not frontier:
+                break
+        return paths
+
+    def aggregate_metric(self, metric_name: str, *, group_by: str | None = None, agg: str = "sum",
+                         filters: dict[str, Any] | None = None) -> dict[Any, Any]:
+        """Group-by aggregation over a governed metric.
+
+        The metric's canonical computation is applied to each (filtered) object
+        of its type, then aggregated with sum/avg/min/max/count.
+        group_by is either a property of the metric's object type, or
+        "link:<LinkType>" to group by the pk of the object linked through that
+        link type (e.g. group KeyVersion metrics per SecretMetadata). Objects
+        without a group value fall into the None bucket. Without group_by the
+        result is {"_all": value}.
+        """
+        if metric_name not in self.metric_definitions:
+            raise OntologyError(f"Metric '{metric_name}' not registered.")
+        if agg not in AGGREGATIONS:
+            raise SchemaError(f"Unknown aggregation '{agg}'. Allowed: {sorted(AGGREGATIONS)}.")
+        m = self.metric_definitions[metric_name]
+        ot = m.object_type
+        key_fn: Callable[[dict[str, Any]], Any]
+        if group_by is None:
+            key_fn = lambda obj: "_all"  # noqa: E731
+        elif group_by.startswith("link:"):
+            lt_name = group_by[5:]
+            lt = self.link_types.get(lt_name)
+            if lt is None:
+                raise SchemaError(f"Link type '{lt_name}' not registered.")
+            if ot not in (lt.source_type, lt.target_type):
+                raise SchemaError(f"Link type '{lt_name}' does not touch object type '{ot}'.")
+            pk_name = self.object_types[ot].primary_key
+            owner: dict[str, str] = {}
+            for lk in self.links:
+                if lk["link_type"] != lt_name:
+                    continue
+                if lt.target_type == ot:
+                    owner.setdefault(lk["target_pk"], lk["source_pk"])
+                else:
+                    owner.setdefault(lk["source_pk"], lk["target_pk"])
+            key_fn = lambda obj: owner.get(str(obj.get(pk_name)))  # noqa: E731
+        else:
+            if group_by not in self.object_types[ot].properties:
+                raise SchemaError(f"Unknown group_by property '{group_by}' for object type '{ot}'.")
+            key_fn = lambda obj: obj.get(group_by)  # noqa: E731
+
+        buckets: dict[Any, list[Any]] = {}
+        for obj in self.search_objects(ot, filters):
+            value = m.expression_fn(obj)
+            buckets.setdefault(key_fn(obj), []).append(value)
+        result: dict[Any, Any] = {}
+        for key, values in buckets.items():
+            if agg == "count":
+                result[key] = len(values)
+                continue
+            nums = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+            if len(nums) != len(values):
+                raise OntologyError(f"Metric '{metric_name}' produced non-numeric values; only 'count' applies.")
+            if agg == "sum":
+                result[key] = sum(nums)
+            elif agg == "avg":
+                result[key] = sum(nums) / len(nums)
+            elif agg == "min":
+                result[key] = min(nums)
+            else:
+                result[key] = max(nums)
+        return result
 
     def traverse_links(self, object_type: str, pk_value: str, link_type_name: str | None = None, depth: int = 1) -> list[dict[str, Any]]:
         """Traverse object graph via links up to given depth."""
@@ -409,6 +705,11 @@ class OntologyRegistry:
         self.add_lineage("Vault Storage Files", "Vault Initialization", "Vault")
         self.add_lineage("Vault", "Secret Encryption Engine", "SecretMetadata")
         self.add_lineage("SecretMetadata", "Key Rotation Scheduler", "KeyVersion")
+        # Field-level lineage feeding the governed metrics, and their agent consumers
+        self.add_lineage("KeyVersion.rotation_age_days", "rotation_age metric", "rotation_age")
+        self.add_lineage("AccessPolicy.permissions", "access_count metric", "access_count")
+        self.add_lineage("rotation_age", "Ontology agent query surface", "AI Agents")
+        self.add_lineage("access_count", "Ontology agent query surface", "AI Agents")
 
     def _bind_domain_behaviour(self) -> None:
         """Bind the built-in metrics and actions. They hold callables, so they
