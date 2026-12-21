@@ -258,3 +258,9 @@ def test_http_unexpected_error_returns_500_not_dropped_connection(http, monkeypa
     assert status == 500 and body == {"error": "Internal error."}
     status, body = http("POST", "/v1/ontology/tools/ontology_describe", {})
     assert status == 500 and "secret" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("raw", [b'{"filters": {"x": NaN}}', b'{"limit": Infinity}', b"[" * 20000 + b"]" * 20000])
+def test_http_rejects_nonfinite_and_pathologically_nested_json(http, raw):
+    status, body = http("POST", "/v1/ontology/tools/ontology_search", raw)
+    assert status == 400 and body == {"error": "Body is not valid JSON."}

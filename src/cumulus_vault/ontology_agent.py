@@ -326,9 +326,12 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
             if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
                 raise AgentToolError("Content-Type must be application/json.", 415)
             raw = self.rfile.read(length) if length else b"{}"
+            def _reject_constant(name: str) -> Any:
+                raise ValueError(f"Non-finite JSON constant {name}.")
+
             try:
-                return json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                return json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+            except (UnicodeDecodeError, ValueError, RecursionError):  # JSONDecodeError is a ValueError
                 raise AgentToolError("Body is not valid JSON.")
 
         def do_GET(self) -> None:  # noqa: N802
