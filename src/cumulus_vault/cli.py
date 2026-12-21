@@ -115,17 +115,34 @@ def _run_ontology(args) -> int:
             raise ValueError(f"refusing to bind non-loopback host {args.host!r} without --allow-remote")
         if not 0 <= args.port <= 65535:
             raise ValueError("port must be between 0 and 65535")
+        if args.sync_interval and args.sync_interval < 1:
+            raise ValueError("--sync-interval must be 0 (off) or at least 1 second")
         tokens = _load_ontology_tokens(Path(args.tokens).expanduser())
         registry = OntologyRegistry(db)
         server = create_server(registry, tokens, host=args.host, port=args.port)
         bound_host, bound_port = server.server_address[0], server.server_address[1]
         print(json.dumps({"listening": f"http://{bound_host}:{bound_port}", "host": bound_host, "port": bound_port,
                           "persistence": str(db), "principals": len(tokens)}), flush=True)
+        stop = threading.Event()
+        if args.sync_interval:
+            from .ontology_sync import sync_vault
+            vault = _vault(args)
+
+            def _sync_loop() -> None:
+                while not stop.wait(args.sync_interval):
+                    try:
+                        with server.surface.locked():
+                            sync_vault(registry, vault)
+                    except Exception as exc:  # keep serving; report the class only, never contents
+                        print(json.dumps({"sync_error": type(exc).__name__}), file=sys.stderr, flush=True)
+
+            threading.Thread(target=_sync_loop, name="ontology-sync", daemon=True).start()
         try:
             server.serve_forever(poll_interval=0.2)
         except KeyboardInterrupt:
             pass
         finally:
+            stop.set()
             server.server_close()
         return 0
     raise ValueError(f"unknown ontology command: {args.ontology_cmd}")
@@ -178,6 +195,8 @@ def _run(argv: list[str] | None) -> int:
                          help="JSON file mapping principal -> bearer token (chmod 600); contents are never printed")
     ont_srv.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     ont_srv.add_argument("--port", type=int, default=8765, help="bind port (0 picks a free port)")
+    ont_srv.add_argument("--sync-interval", type=float, default=0,
+                         help="seconds between automatic vault syncs while serving (0 = off; minimum 1)")
     ont_srv.add_argument("--allow-remote", action="store_true", help="allow binding a non-loopback address")
     args = p.parse_args(argv)
 

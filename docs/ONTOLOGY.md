@@ -83,3 +83,5 @@ cvault ontology serve --db ~/.cumulus-vault/ontology.json --tokens tokens.json -
 ```
 
 Then `curl -H "Authorization: Bearer <token>" http://127.0.0.1:8765/v1/ontology/schema`.
+
+`cvault ontology serve --sync-interval N` re-runs the vault sync every N seconds (N >= 1; 0 disables, the default) on a background thread. The sync holds the agent surface lock, so it never interleaves with an agent read or action, and a failed sync logs only the exception class to stderr and keeps serving.
