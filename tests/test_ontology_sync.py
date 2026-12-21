@@ -88,3 +88,30 @@ def test_vault_id_stable_and_cli_sync(tmp_path, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["secrets"] == 1 and out["vault_id"] == vault_id(v)
     assert OntologyRegistry(db).get_object("Vault", out["vault_id"]) is not None
+
+
+def test_label_owned_by_other_vault_is_not_stolen(tmp_path):
+    a = _vault(tmp_path)
+    home_b = tmp_path / "home_b"
+    b = Vault(home_b, LocalBackend(home_b / "store"))
+    b.init()
+    a.backup(_src(tmp_path, "da", "1"), label="shared")
+    b.backup(_src(tmp_path, "db", "2"), label="shared")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, a)
+    out = sync_vault(reg, b)
+    owners = [lk["source_pk"] for lk in reg.links
+              if lk["link_type"] == "Vault-contains-SecretMetadata" and lk["target_pk"] == "shared"]
+    assert owners == [vault_id(a)]
+    assert out["new_links"] == 0
+
+
+def test_synced_state_survives_reload_and_resync(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "d", "1"), label="d")
+    path = tmp_path / "o.json"
+    sync_vault(OntologyRegistry(path), v)
+    reg2 = OntologyRegistry(path)
+    assert reg2.get_object("SecretMetadata", "d")["version_count"] == 1
+    n = len(reg2.links)
+    assert sync_vault(reg2, v)["new_links"] == 0 and len(reg2.links) == n

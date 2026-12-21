@@ -141,6 +141,10 @@ class OntologyAgentSurface:
         self.registry = registry
         self._lock = threading.RLock()
 
+    def locked(self):
+        """The surface lock, for callers (periodic vault sync) that mutate the registry out of band."""
+        return self._lock
+
     @staticmethod
     def list_tools() -> list[dict[str, Any]]:
         return json.loads(json.dumps(TOOLS))  # deep copy; callers cannot mutate ours
@@ -400,4 +404,5 @@ def create_server(registry: OntologyRegistry, tokens: dict[str, str], host: str 
     surface = OntologyAgentSurface(registry)
     server = ThreadingHTTPServer((host, port), make_handler(surface, TokenAuthenticator(tokens)))
     server.daemon_threads = True
+    server.surface = surface  # type: ignore[attr-defined]  # lets the CLI serialize syncs with agent calls
     return server

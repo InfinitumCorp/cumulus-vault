@@ -101,3 +101,11 @@ def test_ontology_persistence_roundtrip(tmp_path):
     obj = reg2.get_object("Vault", "v99")
     assert obj is not None
     assert obj["name"] == "PersistentVault"
+
+
+def test_traverse_links_depth_is_bounded():
+    import pytest
+    from cumulus_vault.ontology import MAX_TRAVERSAL_DEPTH, SchemaError
+    reg = OntologyRegistry()
+    with pytest.raises(SchemaError):
+        reg.traverse_links("Vault", "v1", depth=MAX_TRAVERSAL_DEPTH + 1)

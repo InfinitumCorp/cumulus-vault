@@ -161,3 +161,33 @@ def test_serve_end_to_end_over_http(tmp_path):
         assert status == 200 and any(t["name"] == "ontology_action" for t in body["result"]["tools"])
     finally:
         _stop(proc)
+
+
+def test_serve_rejects_sub_second_sync_interval(tmp_path, capsys):
+    tokens = _write_tokens(tmp_path / "tokens.json", {"root": ROOT_TOK})
+    rc = main(["--home", str(tmp_path / "home"), "ontology", "serve", "--tokens", str(tokens),
+               "--port", "0", "--sync-interval", "0.1"])
+    assert rc == 1
+    assert "--sync-interval" in capsys.readouterr().err
+
+
+def test_serve_periodic_sync_populates_ontology_under_lock(tmp_path):
+    import time
+    from cumulus_vault.ontology_agent import create_server
+    from cumulus_vault.ontology_sync import sync_vault
+    from cumulus_vault.storage import LocalBackend
+    from cumulus_vault.vault import Vault
+
+    home = tmp_path / "home"
+    v = Vault(home, LocalBackend(home / "store"))
+    v.init()
+    reg = OntologyRegistry(tmp_path / "o.json")
+    server = create_server(reg, {ROOT_TOK: "root"}, port=0)
+    try:
+        # the surface lock is re-entrant and shared with request handling
+        with server.surface.locked():
+            out = sync_vault(reg, v, now=time.time())
+        assert out["key_versions"] == 1
+        assert reg.get_object("KeyVersion", "current")["algorithm"]
+    finally:
+        server.server_close()
