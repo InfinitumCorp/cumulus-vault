@@ -331,3 +331,9 @@ def test_nonfinite_results_never_emit_invalid_json(http, surface, monkeypatch):
     resp = surface.handle_jsonrpc("alice", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                             "params": {"name": "ontology_describe", "arguments": {}}})
     assert resp["error"]["code"] == -32603
+
+
+def test_token_authenticator_rejects_non_string_principal():
+    for bad in (5, None, "", b"alice"):
+        with pytest.raises(ValueError):
+            TokenAuthenticator({"x" * 16: bad})

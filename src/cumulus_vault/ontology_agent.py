@@ -281,7 +281,7 @@ class TokenAuthenticator:
         for token, principal in tokens.items():
             if not isinstance(token, str) or len(token) < 16:
                 raise ValueError("Bearer tokens must be strings of at least 16 characters.")
-            if not principal:
+            if not isinstance(principal, str) or not principal:
                 raise ValueError("Each token must map to a non-empty principal.")
             self._entries.append((_token_digest(token), principal))
 
