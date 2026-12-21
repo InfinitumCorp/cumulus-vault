@@ -285,9 +285,10 @@ class TokenAuthenticator:
             self._entries.append((_token_digest(token), principal))
 
     def principal_for(self, header: str | None) -> str | None:
-        if not header or not header.startswith("Bearer "):
+        # RFC 7235: the auth scheme name is case-insensitive.
+        if not header or header[:7].lower() != "bearer ":
             return None
-        digest = _token_digest(header[len("Bearer "):].strip())
+        digest = _token_digest(header[7:].strip())
         found = None
         for d, principal in self._entries:  # constant-time compare against every entry
             if hmac.compare_digest(d, digest):

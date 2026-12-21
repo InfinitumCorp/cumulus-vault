@@ -171,6 +171,10 @@ def test_token_authenticator():
     a = TokenAuthenticator({TOK_ALICE: "alice"})
     assert a.principal_for("Bearer " + TOK_ALICE) == "alice"
     assert a.principal_for("Bearer " + TOK_ALICE + "x") is None
+    assert a.principal_for("bearer " + TOK_ALICE) == "alice"  # scheme is case-insensitive
+    assert a.principal_for("BEARER " + TOK_ALICE) == "alice"
+    assert a.principal_for("Bearer") is None
+    assert a.principal_for("Basic " + TOK_ALICE) is None
     assert a.principal_for(TOK_ALICE) is None and a.principal_for(None) is None
 
 
