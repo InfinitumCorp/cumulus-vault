@@ -30,6 +30,7 @@ MCP_PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "cumulus-vault-ontology"
 MAX_BODY_BYTES = 64 * 1024
 MAX_SEARCH_LIMIT = 200
+REQUEST_TIMEOUT_S = 30.0  # per-socket-operation; stops stalled clients pinning a thread forever
 
 
 class AgentToolError(Exception):
@@ -147,7 +148,7 @@ class OntologyAgentSurface:
     def call_tool(self, principal: str, name: str, arguments: Any = None) -> Any:
         if not principal or not isinstance(principal, str):
             raise AgentToolError("Unauthenticated.", 401)
-        tool = _TOOLS_BY_NAME.get(name)
+        tool = _TOOLS_BY_NAME.get(name) if isinstance(name, str) else None  # unhashable names must not raise TypeError
         if tool is None:
             raise AgentToolError(f"Unknown tool '{name}'.", 404)
         args = validate_arguments(tool["inputSchema"], arguments)
@@ -237,6 +238,8 @@ class OntologyAgentSurface:
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
         if "id" not in msg:
             return None
+        if msg["id"] is not None and (isinstance(msg["id"], bool) or not isinstance(msg["id"], (str, int))):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
         mid, method, params = msg["id"], msg["method"], msg.get("params") or {}
 
         def ok(result: Any) -> dict[str, Any]:
@@ -256,9 +259,12 @@ class OntologyAgentSurface:
                 return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool '{params['name']}'"}}
             try:
                 result = self.call_tool(principal, params["name"], params.get("arguments"))
+                text = json.dumps(result, sort_keys=True, allow_nan=False)
             except AgentToolError as e:
                 return ok({"content": [{"type": "text", "text": str(e)}], "isError": True})
-            return ok({"content": [{"type": "text", "text": json.dumps(result, sort_keys=True)}],
+            except Exception:  # noqa: BLE001 - JSON-RPC callers get a correlated error, no internals
+                return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Internal error"}}
+            return ok({"content": [{"type": "text", "text": text}],
                        "structuredContent": {"result": result}, "isError": False})
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "Method not found"}}
 
@@ -275,14 +281,15 @@ class TokenAuthenticator:
         for token, principal in tokens.items():
             if not isinstance(token, str) or len(token) < 16:
                 raise ValueError("Bearer tokens must be strings of at least 16 characters.")
-            if not principal:
+            if not isinstance(principal, str) or not principal:
                 raise ValueError("Each token must map to a non-empty principal.")
             self._entries.append((_token_digest(token), principal))
 
     def principal_for(self, header: str | None) -> str | None:
-        if not header or not header.startswith("Bearer "):
+        # RFC 7235: the auth scheme name is case-insensitive.
+        if not header or header[:7].lower() != "bearer ":
             return None
-        digest = _token_digest(header[len("Bearer "):].strip())
+        digest = _token_digest(header[7:].strip())
         found = None
         for d, principal in self._entries:  # constant-time compare against every entry
             if hmac.compare_digest(d, digest):
@@ -294,12 +301,13 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
     class Handler(BaseHTTPRequestHandler):
         server_version = "CumulusVaultOntology/1"
         sys_version = ""
+        timeout = REQUEST_TIMEOUT_S
 
         def log_message(self, fmt: str, *args: Any) -> None:  # no request logging (headers carry tokens)
             pass
 
         def _send(self, status: int, payload: Any) -> None:
-            body = json.dumps(payload, sort_keys=True).encode("utf-8")
+            body = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")  # never emit NaN/Infinity (invalid JSON)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -315,18 +323,28 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
             return p
 
         def _body(self) -> Any:
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            if not (raw_len.isascii() and raw_len.isdigit()):  # reject "+5", "1_0", "-1", unicode digits
                 raise AgentToolError("Bad Content-Length.")
-            if length < 0 or length > MAX_BODY_BYTES:
+            length = int(raw_len)
+            if length > MAX_BODY_BYTES:
                 raise AgentToolError("Request body too large.", 413)
-            if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
+            if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
                 raise AgentToolError("Content-Type must be application/json.", 415)
-            raw = self.rfile.read(length) if length else b"{}"
             try:
-                return json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                raw = self.rfile.read(length) if length else b"{}"
+            except TimeoutError:
+                self.close_connection = True
+                raise AgentToolError("Timed out reading request body.", 408)
+            if len(raw) != length and length:
+                self.close_connection = True
+                raise AgentToolError("Truncated request body.")
+            def _reject_constant(name: str) -> Any:
+                raise ValueError(f"Non-finite JSON constant {name}.")
+
+            try:
+                return json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+            except (UnicodeDecodeError, ValueError, RecursionError):  # JSONDecodeError is a ValueError
                 raise AgentToolError("Body is not valid JSON.")
 
         def do_GET(self) -> None:  # noqa: N802
@@ -334,12 +352,17 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
             if principal is None:
                 return
             path = self.path.split("?", 1)[0]
-            if path == "/v1/ontology/tools":
-                self._send(200, {"tools": surface.list_tools()})
-            elif path == "/v1/ontology/schema":
-                self._send(200, {"result": surface.call_tool(principal, "ontology_describe", {})})
-            else:
-                self._send(404, {"error": "Not found."})
+            try:
+                if path == "/v1/ontology/tools":
+                    self._send(200, {"tools": surface.list_tools()})
+                elif path == "/v1/ontology/schema":
+                    self._send(200, {"result": surface.call_tool(principal, "ontology_describe", {})})
+                else:
+                    self._send(404, {"error": "Not found."})
+            except AgentToolError as e:
+                self._send(e.status, {"error": str(e)})
+            except Exception:  # noqa: BLE001 - never drop the connection or leak internals
+                self._send(500, {"error": "Internal error."})
 
         def do_POST(self) -> None:  # noqa: N802
             principal = self._principal()
@@ -365,6 +388,8 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
                 self._send(404, {"error": "Not found."})
             except AgentToolError as e:
                 self._send(e.status, {"error": str(e)})
+            except Exception:  # noqa: BLE001 - never drop the connection or leak internals
+                self._send(500, {"error": "Internal error."})
 
     return Handler
 
