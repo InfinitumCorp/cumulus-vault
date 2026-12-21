@@ -322,3 +322,12 @@ def test_mcp_unexpected_tool_error_is_jsonrpc_internal_error(surface, monkeypatc
 @pytest.mark.parametrize("ctype", ["Application/JSON", "APPLICATION/json; charset=utf-8"])
 def test_http_content_type_is_case_insensitive(http, ctype):
     assert http("POST", "/v1/ontology/tools/ontology_describe", {}, content_type=ctype)[0] == 200
+
+
+def test_nonfinite_results_never_emit_invalid_json(http, surface, monkeypatch):
+    monkeypatch.setattr(OntologyAgentSurface, "call_tool", lambda self, *a, **k: {"v": float("nan")})
+    status, body = http("POST", "/v1/ontology/tools/ontology_describe", {})
+    assert status == 500 and body == {"error": "Internal error."}
+    resp = surface.handle_jsonrpc("alice", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                            "params": {"name": "ontology_describe", "arguments": {}}})
+    assert resp["error"]["code"] == -32603

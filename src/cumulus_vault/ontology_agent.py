@@ -259,11 +259,12 @@ class OntologyAgentSurface:
                 return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool '{params['name']}'"}}
             try:
                 result = self.call_tool(principal, params["name"], params.get("arguments"))
+                text = json.dumps(result, sort_keys=True, allow_nan=False)
             except AgentToolError as e:
                 return ok({"content": [{"type": "text", "text": str(e)}], "isError": True})
             except Exception:  # noqa: BLE001 - JSON-RPC callers get a correlated error, no internals
                 return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Internal error"}}
-            return ok({"content": [{"type": "text", "text": json.dumps(result, sort_keys=True)}],
+            return ok({"content": [{"type": "text", "text": text}],
                        "structuredContent": {"result": result}, "isError": False})
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "Method not found"}}
 
@@ -306,7 +307,7 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
             pass
 
         def _send(self, status: int, payload: Any) -> None:
-            body = json.dumps(payload, sort_keys=True).encode("utf-8")
+            body = json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")  # never emit NaN/Infinity (invalid JSON)
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
