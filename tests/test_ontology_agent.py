@@ -337,3 +337,10 @@ def test_token_authenticator_rejects_non_string_principal():
     for bad in (5, None, "", b"alice"):
         with pytest.raises(ValueError):
             TokenAuthenticator({"x" * 16: bad})
+
+
+@pytest.mark.parametrize("bad_name", [["ontology_describe"], {"a": 1}, 5, None])
+def test_call_tool_non_string_name_is_404_not_typeerror(surface, bad_name):
+    with pytest.raises(AgentToolError) as ei:
+        surface.call_tool("alice", bad_name)
+    assert ei.value.status == 404

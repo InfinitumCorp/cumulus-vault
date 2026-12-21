@@ -148,7 +148,7 @@ class OntologyAgentSurface:
     def call_tool(self, principal: str, name: str, arguments: Any = None) -> Any:
         if not principal or not isinstance(principal, str):
             raise AgentToolError("Unauthenticated.", 401)
-        tool = _TOOLS_BY_NAME.get(name)
+        tool = _TOOLS_BY_NAME.get(name) if isinstance(name, str) else None  # unhashable names must not raise TypeError
         if tool is None:
             raise AgentToolError(f"Unknown tool '{name}'.", 404)
         args = validate_arguments(tool["inputSchema"], arguments)
