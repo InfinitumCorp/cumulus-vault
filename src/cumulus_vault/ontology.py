@@ -899,6 +899,8 @@ class OntologyRegistry:
         """Traverse object graph via links up to given depth."""
         if depth < 1:
             return []
+        if depth > MAX_TRAVERSAL_DEPTH:
+            raise SchemaError(f"depth must be between 1 and {MAX_TRAVERSAL_DEPTH}.")
         visited_links = set()
         current_layer = [(object_type, str(pk_value))]
         result_objects = []
