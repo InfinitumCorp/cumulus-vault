@@ -106,6 +106,10 @@ def _run_ontology(args) -> int:
         surface = OntologyAgentSurface(OntologyRegistry(db))
         print(json.dumps(surface.call_tool("schema-reader", "ontology_describe", {}), indent=2, sort_keys=True))
         return 0
+    if args.ontology_cmd == "sync":
+        from .ontology_sync import sync_vault
+        print(json.dumps(sync_vault(OntologyRegistry(db), _vault(args)), sort_keys=True))
+        return 0
     if args.ontology_cmd == "serve":
         if args.host not in _LOOPBACK_HOSTS and not args.allow_remote:
             raise ValueError(f"refusing to bind non-loopback host {args.host!r} without --allow-remote")
@@ -166,6 +170,8 @@ def _run(argv: list[str] | None) -> int:
     ont_sub = ont.add_subparsers(dest="ontology_cmd", required=True)
     ont_desc = ont_sub.add_parser("describe", help="print the ontology schema as JSON (types, links, metrics, actions; no rows)")
     ont_desc.add_argument("--db", type=Path, default=None, help="ontology JSON file (default: <home>/ontology.json)")
+    ont_sync = ont_sub.add_parser("sync", help="upsert vault ledger/key metadata (never values) into the ontology file")
+    ont_sync.add_argument("--db", type=Path, default=None, help="ontology JSON file (default: <home>/ontology.json)")
     ont_srv = ont_sub.add_parser("serve", help="serve the agent surface (REST + MCP JSON-RPC) on localhost")
     ont_srv.add_argument("--db", type=Path, default=None, help="ontology JSON file (default: <home>/ontology.json)")
     ont_srv.add_argument("--tokens", type=Path, required=True,
