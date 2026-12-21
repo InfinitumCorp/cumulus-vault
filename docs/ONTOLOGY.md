@@ -62,3 +62,23 @@ Policy checks no longer trust principal names. A principal called `admin` gets n
   - `POST /v1/ontology/mcp`: MCP JSON-RPC 2.0 with `initialize`, `ping`, `tools/list` and `tools/call`. A policy denial comes back as `isError: true`. Notifications get a 202 response.
 - Bodies must be `application/json` and at most 64 KiB. Search `limit` is capped at 200 and traversal depth at 6.
 - **Extending:** add a descriptor to `TOOLS` and a `_t_<suffix>` method on `OntologyAgentSurface`, and keep all data access inside a `secure_*` registry method.
+
+## Command line: `cvault ontology`
+
+The CLI wires the registry and the agent surface together. Both subcommands use `--db <file>` (default `<home>/ontology.json`); the ontology store is separate from the backup ledger.
+
+- `cvault ontology describe [--db FILE]` prints the schema as JSON: object types (with primary key, properties, schema version, deprecation, protected columns), link types, metrics and actions. It never prints data rows, so it needs no token or role.
+- `cvault ontology serve --tokens FILE [--db FILE] [--host 127.0.0.1] [--port 8765] [--allow-remote]` loads the ontology from `--db` (seeding the default domain if the file does not exist yet) and serves the HTTP/MCP agent surface described above. It prints one JSON line when listening, e.g. `{"listening": "http://127.0.0.1:8765", "host": "127.0.0.1", "port": 8765, "persistence": ".../ontology.json", "principals": 2}`, then serves until interrupted (SIGINT/SIGTERM shut the socket down cleanly). `--port 0` picks a free port.
+  - **Token file** is a JSON object mapping principal to bearer token: `{"alice": "<token of 16+ chars>", "root": "<another token>"}`. Tokens must be unique; a duplicate, a short token or a blank principal is rejected. The file must not be accessible by group or others (`chmod 600 tokens.json`), otherwise startup fails with a hint. Its contents are never printed, logged or stored — the server keeps only SHA-256 digests.
+  - **Bind guard:** only loopback hosts (`127.0.0.1`, `::1`, `localhost`) are accepted unless `--allow-remote` is given explicitly. Ports must be 0-65535.
+  - State changes made through the surface (committed actions, their audit entries) are persisted to `--db` immediately; dry-runs and reads do not write.
+
+Example:
+
+```sh
+printf '%s' '{"root": "'"$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"'"}' > tokens.json
+chmod 600 tokens.json
+cvault ontology serve --db ~/.cumulus-vault/ontology.json --tokens tokens.json --port 8765
+```
+
+Then `curl -H "Authorization: Bearer <token>" http://127.0.0.1:8765/v1/ontology/schema`.

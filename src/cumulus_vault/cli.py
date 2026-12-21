@@ -63,6 +63,70 @@ def _unwind_on_termination():
             signal.signal(signum, signal.SIG_DFL)
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _load_ontology_tokens(path: Path) -> dict[str, str]:
+    """Read a principal -> bearer token JSON map for `cvault ontology serve`.
+
+    The file must not be readable or writable by group/others on POSIX. The
+    server keeps only SHA-256 digests, and tokens are never printed or logged.
+    """
+    st = path.stat()
+    if os.name == "posix" and (st.st_mode & 0o077):
+        raise PermissionError(f"token file {path} is accessible by group/others; run: chmod 600 {path}")
+    if st.st_size > 1024 * 1024:
+        raise ValueError(f"token file {path} is too large (max 1 MiB)")
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not data:
+        raise ValueError(f"token file {path} must be a non-empty JSON object mapping principal -> token")
+    tokens: dict[str, str] = {}
+    seen: set[str] = set()
+    for principal, token in data.items():
+        if not isinstance(principal, str) or not principal.strip():
+            raise ValueError("token file principals must be non-empty strings")
+        if not isinstance(token, str) or len(token) < 16:
+            raise ValueError(f"token for principal {principal!r} must be a string of at least 16 characters")
+        if token in seen:
+            raise ValueError(f"token file has a duplicate token for principal {principal!r}")
+        seen.add(token)
+        tokens[token] = principal
+    return tokens
+
+
+def _run_ontology(args) -> int:
+    """`cvault ontology describe|serve`: schema summary and the agent HTTP surface."""
+    from .ontology import OntologyRegistry
+    from .ontology_agent import OntologyAgentSurface, create_server
+
+    db = Path(args.db).expanduser() if args.db else Path(args.home).expanduser() / "ontology.json"
+    if args.ontology_cmd == "describe":
+        # Schema only: describe never returns data rows, so no role is needed.
+        surface = OntologyAgentSurface(OntologyRegistry(db))
+        print(json.dumps(surface.call_tool("schema-reader", "ontology_describe", {}), indent=2, sort_keys=True))
+        return 0
+    if args.ontology_cmd == "serve":
+        if args.host not in _LOOPBACK_HOSTS and not args.allow_remote:
+            raise ValueError(f"refusing to bind non-loopback host {args.host!r} without --allow-remote")
+        if not 0 <= args.port <= 65535:
+            raise ValueError("port must be between 0 and 65535")
+        tokens = _load_ontology_tokens(Path(args.tokens).expanduser())
+        registry = OntologyRegistry(db)
+        server = create_server(registry, tokens, host=args.host, port=args.port)
+        bound_host, bound_port = server.server_address[0], server.server_address[1]
+        print(json.dumps({"listening": f"http://{bound_host}:{bound_port}", "host": bound_host, "port": bound_port,
+                          "persistence": str(db), "principals": len(tokens)}), flush=True)
+        try:
+            server.serve_forever(poll_interval=0.2)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
+    raise ValueError(f"unknown ontology command: {args.ontology_cmd}")
+
+
 def main(argv: list[str] | None = None) -> int:
     with _unwind_on_termination():
         return _run(argv)
@@ -98,9 +162,22 @@ def _run(argv: list[str] | None) -> int:
     sub.add_parser("status", help="read-only health summary as JSON (exit 2 if anything needs attention)")
     sub.add_parser("log", help="show the backup ledger (exit 2 if its hash chain fails to verify)")
     sub.add_parser("anchor", help="timestamp the ledger head in Bitcoin (OpenTimestamps)")
+    ont = sub.add_parser("ontology", help="Unity Ontology: schema summary and the policy-enforced agent surface")
+    ont_sub = ont.add_subparsers(dest="ontology_cmd", required=True)
+    ont_desc = ont_sub.add_parser("describe", help="print the ontology schema as JSON (types, links, metrics, actions; no rows)")
+    ont_desc.add_argument("--db", type=Path, default=None, help="ontology JSON file (default: <home>/ontology.json)")
+    ont_srv = ont_sub.add_parser("serve", help="serve the agent surface (REST + MCP JSON-RPC) on localhost")
+    ont_srv.add_argument("--db", type=Path, default=None, help="ontology JSON file (default: <home>/ontology.json)")
+    ont_srv.add_argument("--tokens", type=Path, required=True,
+                         help="JSON file mapping principal -> bearer token (chmod 600); contents are never printed")
+    ont_srv.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
+    ont_srv.add_argument("--port", type=int, default=8765, help="bind port (0 picks a free port)")
+    ont_srv.add_argument("--allow-remote", action="store_true", help="allow binding a non-loopback address")
     args = p.parse_args(argv)
 
     try:
+        if args.cmd == "ontology":
+            return _run_ontology(args)
         vault = _vault(args)
         if args.cmd == "init":
             print(f"Key created at {vault.init()} - keep an offline copy; without it backups cannot be restored.")
