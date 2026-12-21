@@ -261,6 +261,8 @@ class OntologyAgentSurface:
                 result = self.call_tool(principal, params["name"], params.get("arguments"))
             except AgentToolError as e:
                 return ok({"content": [{"type": "text", "text": str(e)}], "isError": True})
+            except Exception:  # noqa: BLE001 - JSON-RPC callers get a correlated error, no internals
+                return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Internal error"}}
             return ok({"content": [{"type": "text", "text": json.dumps(result, sort_keys=True)}],
                        "structuredContent": {"result": result}, "isError": False})
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "Method not found"}}

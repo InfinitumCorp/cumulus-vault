@@ -303,3 +303,13 @@ def test_stalled_body_times_out_with_408(reg, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_mcp_unexpected_tool_error_is_jsonrpc_internal_error(surface, monkeypatch):
+    def boom(self, *a, **k):
+        raise RuntimeError("secret internal detail")
+    monkeypatch.setattr(OntologyAgentSurface, "call_tool", boom)
+    resp = surface.handle_jsonrpc("alice", {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                                            "params": {"name": "ontology_describe", "arguments": {}}})
+    assert resp["id"] == 7 and resp["error"]["code"] == -32603
+    assert "secret" not in json.dumps(resp)
