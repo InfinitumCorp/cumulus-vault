@@ -104,3 +104,14 @@ def test_label_owned_by_other_vault_is_not_stolen(tmp_path):
               if lk["link_type"] == "Vault-contains-SecretMetadata" and lk["target_pk"] == "shared"]
     assert owners == [vault_id(a)]
     assert out["new_links"] == 0
+
+
+def test_synced_state_survives_reload_and_resync(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "d", "1"), label="d")
+    path = tmp_path / "o.json"
+    sync_vault(OntologyRegistry(path), v)
+    reg2 = OntologyRegistry(path)
+    assert reg2.get_object("SecretMetadata", "d")["version_count"] == 1
+    n = len(reg2.links)
+    assert sync_vault(reg2, v)["new_links"] == 0 and len(reg2.links) == n
