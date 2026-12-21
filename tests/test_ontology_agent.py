@@ -241,3 +241,20 @@ def test_http_mcp_endpoint(http):
     assert status == 200 and body["result"]["structuredContent"]["result"]["groups"] == [{"key": "_all", "value": 90}]
     status, body = http("POST", "/v1/ontology/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"})
     assert status == 202 and body is None
+
+
+def test_mcp_rejects_invalid_request_ids(surface):
+    for bad in ({"a": 1}, [1], True, 1.5):
+        resp = surface.handle_jsonrpc("alice", {"jsonrpc": "2.0", "id": bad, "method": "ping"})
+        assert resp["error"]["code"] == -32600 and resp["id"] is None
+    assert surface.handle_jsonrpc("alice", {"jsonrpc": "2.0", "id": "x", "method": "ping"})["result"] == {}
+
+
+def test_http_unexpected_error_returns_500_not_dropped_connection(http, monkeypatch):
+    def boom(self, *a, **k):
+        raise RuntimeError("secret internal detail")
+    monkeypatch.setattr(OntologyAgentSurface, "call_tool", boom)
+    status, body = http("GET", "/v1/ontology/schema")
+    assert status == 500 and body == {"error": "Internal error."}
+    status, body = http("POST", "/v1/ontology/tools/ontology_describe", {})
+    assert status == 500 and "secret" not in json.dumps(body)

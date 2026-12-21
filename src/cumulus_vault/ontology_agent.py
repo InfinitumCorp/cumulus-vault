@@ -237,6 +237,8 @@ class OntologyAgentSurface:
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
         if "id" not in msg:
             return None
+        if msg["id"] is not None and (isinstance(msg["id"], bool) or not isinstance(msg["id"], (str, int))):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
         mid, method, params = msg["id"], msg["method"], msg.get("params") or {}
 
         def ok(result: Any) -> dict[str, Any]:
@@ -334,12 +336,17 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
             if principal is None:
                 return
             path = self.path.split("?", 1)[0]
-            if path == "/v1/ontology/tools":
-                self._send(200, {"tools": surface.list_tools()})
-            elif path == "/v1/ontology/schema":
-                self._send(200, {"result": surface.call_tool(principal, "ontology_describe", {})})
-            else:
-                self._send(404, {"error": "Not found."})
+            try:
+                if path == "/v1/ontology/tools":
+                    self._send(200, {"tools": surface.list_tools()})
+                elif path == "/v1/ontology/schema":
+                    self._send(200, {"result": surface.call_tool(principal, "ontology_describe", {})})
+                else:
+                    self._send(404, {"error": "Not found."})
+            except AgentToolError as e:
+                self._send(e.status, {"error": str(e)})
+            except Exception:  # noqa: BLE001 - never drop the connection or leak internals
+                self._send(500, {"error": "Internal error."})
 
         def do_POST(self) -> None:  # noqa: N802
             principal = self._principal()
@@ -365,6 +372,8 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
                 self._send(404, {"error": "Not found."})
             except AgentToolError as e:
                 self._send(e.status, {"error": str(e)})
+            except Exception:  # noqa: BLE001 - never drop the connection or leak internals
+                self._send(500, {"error": "Internal error."})
 
     return Handler
 
