@@ -30,6 +30,7 @@ MCP_PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "cumulus-vault-ontology"
 MAX_BODY_BYTES = 64 * 1024
 MAX_SEARCH_LIMIT = 200
+REQUEST_TIMEOUT_S = 30.0  # per-socket-operation; stops stalled clients pinning a thread forever
 
 
 class AgentToolError(Exception):
@@ -296,6 +297,7 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
     class Handler(BaseHTTPRequestHandler):
         server_version = "CumulusVaultOntology/1"
         sys_version = ""
+        timeout = REQUEST_TIMEOUT_S
 
         def log_message(self, fmt: str, *args: Any) -> None:  # no request logging (headers carry tokens)
             pass
@@ -325,7 +327,14 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
                 raise AgentToolError("Request body too large.", 413)
             if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
                 raise AgentToolError("Content-Type must be application/json.", 415)
-            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                raw = self.rfile.read(length) if length else b"{}"
+            except TimeoutError:
+                self.close_connection = True
+                raise AgentToolError("Timed out reading request body.", 408)
+            if len(raw) != length and length:
+                self.close_connection = True
+                raise AgentToolError("Truncated request body.")
             def _reject_constant(name: str) -> Any:
                 raise ValueError(f"Non-finite JSON constant {name}.")
 

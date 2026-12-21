@@ -282,3 +282,24 @@ def test_http_rejects_malformed_content_length(http, value):
     resp = conn.getresponse()
     assert resp.status == 400
     conn.close()
+
+
+def test_stalled_body_times_out_with_408(reg, monkeypatch):
+    import socket
+    from cumulus_vault import ontology_agent
+    monkeypatch.setattr(ontology_agent, "REQUEST_TIMEOUT_S", 0.3)
+    server = create_server(reg, {TOK_ALICE: "alice"})
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5) as s:
+            s.sendall(("POST /v1/ontology/tools/ontology_describe HTTP/1.1\r\nHost: x\r\n"
+                       f"Authorization: Bearer {TOK_ALICE}\r\nContent-Type: application/json\r\n"
+                       "Content-Length: 50\r\n\r\n{").encode())
+            data = b""
+            while chunk := s.recv(4096):
+                data += chunk
+        assert data.startswith(b"HTTP/1.0 408") or data.startswith(b"HTTP/1.1 408")
+    finally:
+        server.shutdown()
+        server.server_close()
