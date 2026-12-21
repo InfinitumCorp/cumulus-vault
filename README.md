@@ -75,6 +75,10 @@ pip install -e '.[dev]'
 pytest
 ```
 
+## Ontology
+
+Cumulus Vault ships a Databricks-style semantic ontology layer (objects, links, governed metrics, lineage, policy-checked actions, and an HTTP/MCP agent surface). See [docs/ONTOLOGY.md](docs/ONTOLOGY.md) and `cvault ontology --help`.
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

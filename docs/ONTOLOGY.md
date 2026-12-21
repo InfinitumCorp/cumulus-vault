@@ -85,3 +85,12 @@ cvault ontology serve --db ~/.cumulus-vault/ontology.json --tokens tokens.json -
 Then `curl -H "Authorization: Bearer <token>" http://127.0.0.1:8765/v1/ontology/schema`.
 
 `cvault ontology serve --sync-interval N` re-runs the vault sync every N seconds (N >= 1; 0 disables, the default) on a background thread. The sync holds the agent surface lock, so it never interleaves with an agent read or action, and a failed sync logs only the exception class to stderr and keeps serving.
+
+## How to extend the ontology
+
+- **New object type:** register it in `src/cumulus_vault/ontology.py` with a primary key, typed properties, a schema version and tags. Mark value-bearing columns as protected so column policies mask them. Never add a property that holds a secret value.
+- **New link type:** give it a source type, a target type and a cardinality (one-to-one, one-to-many or many-to-many). Writes that break the constraints are rejected.
+- **New metric:** define one canonical computation, then reference it by name. Do not recompute it elsewhere.
+- **New action:** declare typed parameters, pre-conditions and the object type it binds to. Every action supports dry-run, and committed actions append a hash-chained audit entry. Add a policy rule before exposing it to agents.
+- **New data source:** extend `ontology_sync.py` with an idempotent upsert that never deletes and never reads secret values. Record lineage edges for each field it fills.
+- **Tests:** add unit tests next to `tests/test_ontology_*.py` and an integration test through the agent surface. Never weaken an existing assertion.
