@@ -1,0 +1,90 @@
+"""Sync of real vault/ledger state into ontology objects (metadata only)."""
+import json
+import os
+import time
+
+from cumulus_vault.cli import main
+from cumulus_vault.ontology import OntologyRegistry
+from cumulus_vault.ontology_sync import sync_vault, vault_id
+from cumulus_vault.storage import LocalBackend
+from cumulus_vault.vault import Vault
+
+
+def _vault(tmp_path):
+    home = tmp_path / "home"
+    v = Vault(home, LocalBackend(home / "store"))
+    v.init()
+    return v
+
+
+def _src(tmp_path, name, text):
+    d = tmp_path / name
+    d.mkdir()
+    (d / "a.txt").write_text(text)
+    return d
+
+
+def test_sync_maps_labels_keys_and_events_without_values(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "docs", "TOP-SECRET-VALUE"), label="docs")
+    v.backup(_src(tmp_path, "docs2", "x"), label="docs")
+    v.backup(_src(tmp_path, "photos", "y"), label="photos")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v, now=time.time())
+    assert out["secrets"] == 2 and out["key_versions"] == 1 and out["audit_events"] == 3
+    assert reg.get_object("SecretMetadata", "docs")["version_count"] == 2
+    assert reg.get_object("KeyVersion", "current")["algorithm"] == "inf512-v1"
+    assert reg.get_object("AuditEvent", "ledger-2")["action"] == "backup"
+    assert {lk["target_pk"] for lk in reg.links if lk["link_type"] == "Vault-contains-SecretMetadata"} == {"docs", "photos"}
+    assert "TOP-SECRET-VALUE" not in (tmp_path / "o.json").read_text()
+    assert v.key_path.read_bytes().hex() not in (tmp_path / "o.json").read_text()
+
+
+def test_sync_is_idempotent_and_picks_up_new_state(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "d", "1"), label="d")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v)
+    links = list(reg.links)
+    again = sync_vault(reg, v)
+    assert again["new_links"] == 0 and reg.links == links
+    v.backup(_src(tmp_path, "e", "2"), label="e")
+    assert sync_vault(reg, v)["new_links"] == 1
+    assert reg.get_object("AuditEvent", "ledger-1") is not None
+
+
+def test_pruned_label_is_marked_not_deleted(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "old", "1"), label="old")
+    v.backup(_src(tmp_path, "new", "2"), label="new")
+    v.prune(keep_last=1, apply=True)
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v)
+    assert reg.get_object("SecretMetadata", "old")["status"] == "pruned"
+    assert reg.get_object("SecretMetadata", "new")["status"] == "live"
+
+
+def test_retired_keys_and_rotation_age(tmp_path):
+    v = _vault(tmp_path)
+    old = time.time() - 10 * 86400
+    os.utime(v.key_path, (old, old))
+    v.rotate_master_key(os.urandom(64))
+    retired = next(v.retired_dir.glob("*.key"))
+    os.utime(retired, (old, old))
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v)
+    assert out["key_versions"] == 2
+    assert reg.get_object("KeyVersion", "retired-1")["rotation_age_days"] >= 10
+    assert reg.get_object("KeyVersion", "current")["rotation_age_days"] == 0
+    assert reg.compute_metric("rotation_age", "retired-1") >= 10
+
+
+def test_vault_id_stable_and_cli_sync(tmp_path, capsys):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "d", "1"), label="d")
+    assert vault_id(v) == vault_id(v)
+    db = tmp_path / "o.json"
+    assert main(["--home", str(v.home), "ontology", "sync", "--db", str(db)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["secrets"] == 1 and out["vault_id"] == vault_id(v)
+    assert OntologyRegistry(db).get_object("Vault", out["vault_id"]) is not None
