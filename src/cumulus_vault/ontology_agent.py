@@ -317,11 +317,11 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
             return p
 
         def _body(self) -> Any:
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            if not (raw_len.isascii() and raw_len.isdigit()):  # reject "+5", "1_0", "-1", unicode digits
                 raise AgentToolError("Bad Content-Length.")
-            if length < 0 or length > MAX_BODY_BYTES:
+            length = int(raw_len)
+            if length > MAX_BODY_BYTES:
                 raise AgentToolError("Request body too large.", 413)
             if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
                 raise AgentToolError("Content-Type must be application/json.", 415)

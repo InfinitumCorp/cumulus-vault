@@ -264,3 +264,21 @@ def test_http_unexpected_error_returns_500_not_dropped_connection(http, monkeypa
 def test_http_rejects_nonfinite_and_pathologically_nested_json(http, raw):
     status, body = http("POST", "/v1/ontology/tools/ontology_search", raw)
     assert status == 400 and body == {"error": "Body is not valid JSON."}
+
+
+@pytest.mark.parametrize("value", ["1_0", "+2", "-1", "abc"])
+def test_http_rejects_malformed_content_length(http, value):
+    import http.client as hc
+    from urllib.parse import urlparse
+    # reuse the running server via the fixture's closure base URL
+    base = http.__closure__ and next(c.cell_contents for c in http.__closure__ if isinstance(c.cell_contents, str) and c.cell_contents.startswith("http://"))
+    u = urlparse(base)
+    conn = hc.HTTPConnection(u.hostname, u.port, timeout=5)
+    conn.putrequest("POST", "/v1/ontology/tools/ontology_describe")
+    conn.putheader("Authorization", "Bearer " + TOK_ALICE)
+    conn.putheader("Content-Type", "application/json")
+    conn.putheader("Content-Length", value)
+    conn.endheaders(b"{}")
+    resp = conn.getresponse()
+    assert resp.status == 400
+    conn.close()
