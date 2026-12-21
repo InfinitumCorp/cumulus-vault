@@ -20,7 +20,11 @@ def _make(tmp_path):
     return vault, ["--home", str(vault.home), "--backend", "local"]
 
 
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+# SIGHUP does not exist on Windows; the module is skipped there but must still import.
+_SIGNALS = [signal.SIGTERM, *([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])]
+
+
+@pytest.mark.parametrize("signum", _SIGNALS)
 def test_terminated_restore_removes_staging(tmp_path, monkeypatch, signum):
     _, home = _make(tmp_path)
     previous = signal.signal(signum, signal.SIG_DFL)

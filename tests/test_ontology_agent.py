@@ -171,6 +171,10 @@ def test_token_authenticator():
     a = TokenAuthenticator({TOK_ALICE: "alice"})
     assert a.principal_for("Bearer " + TOK_ALICE) == "alice"
     assert a.principal_for("Bearer " + TOK_ALICE + "x") is None
+    assert a.principal_for("bearer " + TOK_ALICE) == "alice"  # scheme is case-insensitive
+    assert a.principal_for("BEARER " + TOK_ALICE) == "alice"
+    assert a.principal_for("Bearer") is None
+    assert a.principal_for("Basic " + TOK_ALICE) is None
     assert a.principal_for(TOK_ALICE) is None and a.principal_for(None) is None
 
 
@@ -241,3 +245,102 @@ def test_http_mcp_endpoint(http):
     assert status == 200 and body["result"]["structuredContent"]["result"]["groups"] == [{"key": "_all", "value": 90}]
     status, body = http("POST", "/v1/ontology/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"})
     assert status == 202 and body is None
+
+
+def test_mcp_rejects_invalid_request_ids(surface):
+    for bad in ({"a": 1}, [1], True, 1.5):
+        resp = surface.handle_jsonrpc("alice", {"jsonrpc": "2.0", "id": bad, "method": "ping"})
+        assert resp["error"]["code"] == -32600 and resp["id"] is None
+    assert surface.handle_jsonrpc("alice", {"jsonrpc": "2.0", "id": "x", "method": "ping"})["result"] == {}
+
+
+def test_http_unexpected_error_returns_500_not_dropped_connection(http, monkeypatch):
+    def boom(self, *a, **k):
+        raise RuntimeError("secret internal detail")
+    monkeypatch.setattr(OntologyAgentSurface, "call_tool", boom)
+    status, body = http("GET", "/v1/ontology/schema")
+    assert status == 500 and body == {"error": "Internal error."}
+    status, body = http("POST", "/v1/ontology/tools/ontology_describe", {})
+    assert status == 500 and "secret" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("raw", [b'{"filters": {"x": NaN}}', b'{"limit": Infinity}', b"[" * 20000 + b"]" * 20000])
+def test_http_rejects_nonfinite_and_pathologically_nested_json(http, raw):
+    status, body = http("POST", "/v1/ontology/tools/ontology_search", raw)
+    assert status == 400 and body == {"error": "Body is not valid JSON."}
+
+
+@pytest.mark.parametrize("value", ["1_0", "+2", "-1", "abc"])
+def test_http_rejects_malformed_content_length(http, value):
+    import http.client as hc
+    from urllib.parse import urlparse
+    # reuse the running server via the fixture's closure base URL
+    base = http.__closure__ and next(c.cell_contents for c in http.__closure__ if isinstance(c.cell_contents, str) and c.cell_contents.startswith("http://"))
+    u = urlparse(base)
+    conn = hc.HTTPConnection(u.hostname, u.port, timeout=5)
+    conn.putrequest("POST", "/v1/ontology/tools/ontology_describe")
+    conn.putheader("Authorization", "Bearer " + TOK_ALICE)
+    conn.putheader("Content-Type", "application/json")
+    conn.putheader("Content-Length", value)
+    conn.endheaders(b"{}")
+    resp = conn.getresponse()
+    assert resp.status == 400
+    conn.close()
+
+
+def test_stalled_body_times_out_with_408(reg, monkeypatch):
+    import socket
+    from cumulus_vault import ontology_agent
+    monkeypatch.setattr(ontology_agent, "REQUEST_TIMEOUT_S", 0.3)
+    server = create_server(reg, {TOK_ALICE: "alice"})
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5) as s:
+            s.sendall(("POST /v1/ontology/tools/ontology_describe HTTP/1.1\r\nHost: x\r\n"
+                       f"Authorization: Bearer {TOK_ALICE}\r\nContent-Type: application/json\r\n"
+                       "Content-Length: 50\r\n\r\n{").encode())
+            data = b""
+            while chunk := s.recv(4096):
+                data += chunk
+        assert data.startswith(b"HTTP/1.0 408") or data.startswith(b"HTTP/1.1 408")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_mcp_unexpected_tool_error_is_jsonrpc_internal_error(surface, monkeypatch):
+    def boom(self, *a, **k):
+        raise RuntimeError("secret internal detail")
+    monkeypatch.setattr(OntologyAgentSurface, "call_tool", boom)
+    resp = surface.handle_jsonrpc("alice", {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                                            "params": {"name": "ontology_describe", "arguments": {}}})
+    assert resp["id"] == 7 and resp["error"]["code"] == -32603
+    assert "secret" not in json.dumps(resp)
+
+
+@pytest.mark.parametrize("ctype", ["Application/JSON", "APPLICATION/json; charset=utf-8"])
+def test_http_content_type_is_case_insensitive(http, ctype):
+    assert http("POST", "/v1/ontology/tools/ontology_describe", {}, content_type=ctype)[0] == 200
+
+
+def test_nonfinite_results_never_emit_invalid_json(http, surface, monkeypatch):
+    monkeypatch.setattr(OntologyAgentSurface, "call_tool", lambda self, *a, **k: {"v": float("nan")})
+    status, body = http("POST", "/v1/ontology/tools/ontology_describe", {})
+    assert status == 500 and body == {"error": "Internal error."}
+    resp = surface.handle_jsonrpc("alice", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                            "params": {"name": "ontology_describe", "arguments": {}}})
+    assert resp["error"]["code"] == -32603
+
+
+def test_token_authenticator_rejects_non_string_principal():
+    for bad in (5, None, "", b"alice"):
+        with pytest.raises(ValueError):
+            TokenAuthenticator({"x" * 16: bad})
+
+
+@pytest.mark.parametrize("bad_name", [["ontology_describe"], {"a": 1}, 5, None])
+def test_call_tool_non_string_name_is_404_not_typeerror(surface, bad_name):
+    with pytest.raises(AgentToolError) as ei:
+        surface.call_tool("alice", bad_name)
+    assert ei.value.status == 404
