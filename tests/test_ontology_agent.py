@@ -317,3 +317,8 @@ def test_mcp_unexpected_tool_error_is_jsonrpc_internal_error(surface, monkeypatc
                                             "params": {"name": "ontology_describe", "arguments": {}}})
     assert resp["id"] == 7 and resp["error"]["code"] == -32603
     assert "secret" not in json.dumps(resp)
+
+
+@pytest.mark.parametrize("ctype", ["Application/JSON", "APPLICATION/json; charset=utf-8"])
+def test_http_content_type_is_case_insensitive(http, ctype):
+    assert http("POST", "/v1/ontology/tools/ontology_describe", {}, content_type=ctype)[0] == 200

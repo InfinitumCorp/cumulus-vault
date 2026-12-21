@@ -328,7 +328,7 @@ def make_handler(surface: OntologyAgentSurface, auth: TokenAuthenticator) -> typ
             length = int(raw_len)
             if length > MAX_BODY_BYTES:
                 raise AgentToolError("Request body too large.", 413)
-            if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
+            if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
                 raise AgentToolError("Content-Type must be application/json.", 415)
             try:
                 raw = self.rfile.read(length) if length else b"{}"
