@@ -142,3 +142,17 @@ def test_traverse_links_depth_limits(reg):
     two = reg.traverse_links("Vault", "v1", depth=2)
     assert len(two) >= len(one) >= 1
     assert reg.traverse_links("Vault", "v1", "Vault-contains-SecretMetadata", depth=1) is not None
+
+
+def test_find_paths_direction_and_link_type_filter(reg):
+    # Vault -> SecretMetadata is an "out" hop of Vault-contains-SecretMetadata.
+    out = reg.find_paths("Vault", "v1", "SecretMetadata", "db", max_depth=1, direction="out")
+    assert len(out) == 1 and out[0][0]["direction"] == "out"
+    assert reg.find_paths("Vault", "v1", "SecretMetadata", "db", max_depth=1, direction="in") == []
+    back = reg.find_paths("SecretMetadata", "db", "Vault", "v1", max_depth=1, direction="in")
+    assert len(back) == 1 and back[0][0]["direction"] == "in"
+    only = reg.find_paths("Vault", "v1", "KeyVersion", "k1", max_depth=3,
+                          link_types=["SecretMetadata-has-KeyVersion"])
+    assert only == []
+    full = reg.find_paths("Vault", "v1", "KeyVersion", "k1", max_depth=3)
+    assert full and len(full[0]) == 2
