@@ -127,3 +127,14 @@ def test_save_is_atomic_and_leaves_no_temp_file(tmp_path, monkeypatch):
     assert p.read_text() == before
     assert json.loads(before)["objects"]["Vault"]["v1"]["name"] == "a"
     assert not (tmp_path / "o.json.tmp").exists()
+
+
+def test_deprecation_persists_and_is_idempotent_on_reload(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    reg.deprecate_object_type("AuditEvent")
+    again = OntologyRegistry(p)
+    assert again.object_types["AuditEvent"].deprecated
+    assert again.object_types["AuditEvent"].schema_version == 2
+    with pytest.raises(SchemaError, match="deprecated"):
+        again.put_object("AuditEvent", {"event_id": "e1"})
