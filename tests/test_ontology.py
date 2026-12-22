@@ -109,3 +109,25 @@ def test_traverse_links_depth_is_bounded():
     reg = OntologyRegistry()
     with pytest.raises(SchemaError):
         reg.traverse_links("Vault", "v1", depth=MAX_TRAVERSAL_DEPTH + 1)
+
+
+def test_audit_log_tamper_and_malformed_entries_detected(tmp_path):
+    reg = OntologyRegistry(tmp_path / "ontology.json")
+    reg.put_object("KeyVersion", {"key_id": "k1", "rotation_age_days": 10, "algorithm": "inf512"})
+    reg.grant_role("admin_user", "ontology_admin")
+    reg.execute_action("rotate_key_metadata", "admin_user", "k1", {"new_age": 0})
+    reg.execute_action("rotate_key_metadata", "admin_user", "k1", {"new_age": 1})
+    assert reg.verify_audit_log() is True
+    # Dropping the first entry breaks the chain
+    saved = list(reg.audit_log)
+    reg.audit_log = saved[1:]
+    assert reg.verify_audit_log() is False
+    # Edited field breaks the hash
+    edited = [dict(e) for e in saved]
+    edited[-1]["principal"] = "mallory"
+    reg.audit_log = edited
+    assert reg.verify_audit_log() is False
+    # Malformed entries return False instead of raising
+    for bad in ({"hash": "x"}, {"prev_hash": "0" * 64}, "junk"):
+        reg.audit_log = [bad]
+        assert reg.verify_audit_log() is False

@@ -102,3 +102,9 @@ def test_legacy_edges_without_kinds_still_analyse(tmp_path):
     reg.lineage_edges.append({"upstream": "Vault", "transformation": "legacy", "downstream": "Old Report"})
     report = {r["node"]: r for r in reg.impact_report("Vault")}
     assert report["Old Report"]["kind"] == "consumer"
+
+
+def test_impact_report_non_positive_depth_is_empty_and_unknown_target_is_safe(reg):
+    assert reg.impact_report("KeyVersion.rotation_age_days", max_depth=0) == []
+    assert reg.impact_report("KeyVersion.rotation_age_days", max_depth=-3) == []
+    assert reg.impact_report("no_such_node_xyz") == []

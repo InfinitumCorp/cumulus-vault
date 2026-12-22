@@ -115,3 +115,9 @@ def test_synced_state_survives_reload_and_resync(tmp_path):
     assert reg2.get_object("SecretMetadata", "d")["version_count"] == 1
     n = len(reg2.links)
     assert sync_vault(reg2, v)["new_links"] == 0 and len(reg2.links) == n
+
+
+def test_age_days_clamps_future_mtime_and_floors():
+    from cumulus_vault.ontology_sync import _age_days
+    assert _age_days(2000.0, 1000.0) == 0
+    assert _age_days(0.0, 86400 * 3 + 5) == 3

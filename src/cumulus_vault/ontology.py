@@ -697,11 +697,14 @@ class OntologyRegistry:
     def verify_audit_log(self) -> bool:
         prev_hash = "0" * 64
         for entry in self.audit_log:
-            if entry["prev_hash"] != prev_hash:
+            try:
+                if entry["prev_hash"] != prev_hash:
+                    return False
+                check_entry = dict(entry)
+                expected_hash = check_entry.pop("hash")
+                canonical_str = json.dumps(check_entry, sort_keys=True)
+            except (KeyError, TypeError, ValueError):
                 return False
-            check_entry = dict(entry)
-            expected_hash = check_entry.pop("hash")
-            canonical_str = json.dumps(check_entry, sort_keys=True)
             if hashlib.sha256(canonical_str.encode("utf-8")).hexdigest() != expected_hash:
                 return False
             prev_hash = expected_hash
