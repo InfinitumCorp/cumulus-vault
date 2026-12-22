@@ -120,3 +120,19 @@ def test_action_validation_errors_leave_audit_log_untouched(reg):
     res = reg.execute_action("rotate_key_metadata", "alice", "k1", {"new_age": 0}, dry_run=True)
     assert res["status"] == "simulated"
     assert len(reg.audit_log) == before
+
+
+def test_role_grant_revoke_idempotent_and_audited(reg):
+    n0 = len(reg.audit_log)
+    reg.grant_role("ops2", "key_operator")
+    reg.grant_role("ops2", "key_operator")  # idempotent: no second audit entry
+    assert len(reg.audit_log) == n0 + 1
+    with pytest.raises(PolicyError):
+        reg.grant_role("ops2", "no_such_role")
+    with pytest.raises(PolicyError):
+        reg.grant_role("", "key_operator")
+    reg.revoke_role("ops2", "key_operator")
+    reg.revoke_role("ops2", "key_operator")  # no-op
+    assert "ops2" not in reg.role_bindings
+    assert len(reg.audit_log) == n0 + 2
+    assert reg.verify_audit_log()
