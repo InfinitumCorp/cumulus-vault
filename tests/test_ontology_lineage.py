@@ -112,3 +112,14 @@ def test_impact_report_non_positive_depth_is_empty_and_unknown_target_is_safe(re
 
 def test_upstream_lineage_unknown_target_is_empty(reg):
     assert reg.upstream_lineage("no_such_node") == []
+
+
+def test_add_lineage_idempotent_and_rejects_self_loop_and_blank_transformation(reg):
+    first = reg.add_lineage("ext_feed", "ingest", "Vault")
+    n = len(reg.lineage_edges)
+    assert reg.add_lineage("ext_feed", "ingest", "Vault") is first
+    assert len(reg.lineage_edges) == n
+    with pytest.raises(LineageError):
+        reg.add_lineage("Vault", "noop", "Vault")
+    with pytest.raises(LineageError):
+        reg.add_lineage("ext_feed", "   ", "Vault")
