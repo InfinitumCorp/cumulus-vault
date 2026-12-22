@@ -164,3 +164,13 @@ def test_aggregate_metric_min_and_row_predicate(reg):
                                        row_predicate=lambda o: o["algorithm"] == "inf512")
     assert only_inf512 == {"_all": 3}
     assert reg.aggregate_metric("rotation_age", agg="sum", row_predicate=lambda o: False) == {}
+
+
+def test_search_paging_edge_cases(reg):
+    assert reg.search_objects("KeyVersion", limit=0) == []
+    assert reg.search_objects("KeyVersion", offset=99) == []
+    with pytest.raises(SchemaError):
+        reg.search_objects("KeyVersion", offset=-1)
+    with pytest.raises(SchemaError):
+        reg.search_objects("Nope")
+    assert len(reg.search_objects("KeyVersion", limit=None, offset=1)) == 3
