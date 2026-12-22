@@ -108,3 +108,7 @@ def test_impact_report_non_positive_depth_is_empty_and_unknown_target_is_safe(re
     assert reg.impact_report("KeyVersion.rotation_age_days", max_depth=0) == []
     assert reg.impact_report("KeyVersion.rotation_age_days", max_depth=-3) == []
     assert reg.impact_report("no_such_node_xyz") == []
+
+
+def test_upstream_lineage_unknown_target_is_empty(reg):
+    assert reg.upstream_lineage("no_such_node") == []
