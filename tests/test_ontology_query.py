@@ -156,3 +156,11 @@ def test_find_paths_direction_and_link_type_filter(reg):
     assert only == []
     full = reg.find_paths("Vault", "v1", "KeyVersion", "k1", max_depth=3)
     assert full and len(full[0]) == 2
+
+
+def test_aggregate_metric_min_and_row_predicate(reg):
+    assert reg.aggregate_metric("rotation_age", agg="min") == {"_all": 7}
+    only_inf512 = reg.aggregate_metric("rotation_age", agg="count",
+                                       row_predicate=lambda o: o["algorithm"] == "inf512")
+    assert only_inf512 == {"_all": 3}
+    assert reg.aggregate_metric("rotation_age", agg="sum", row_predicate=lambda o: False) == {}
