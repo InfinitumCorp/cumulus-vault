@@ -107,3 +107,16 @@ def test_column_level_mask_and_no_probe_through_filters(reg):
     full = reg.read_object("root", "AccessPolicy", "p-alice")
     assert full["permissions"] == "read,rotate" and "_masked" not in full
     assert len(reg.secure_search("root", "AccessPolicy", {"permissions": {"contains": "rotate"}})) == 1
+
+
+def test_action_validation_errors_leave_audit_log_untouched(reg):
+    before = len(reg.audit_log)
+    with pytest.raises(PolicyError):
+        reg.execute_action("no_such_action", "alice", "k1", {})
+    with pytest.raises(PolicyError):
+        reg.execute_action("rotate_key_metadata", "alice", "missing-key", {"new_age": 0})
+    with pytest.raises(PolicyError):
+        reg.execute_action("rotate_key_metadata", "alice", "k1", {})
+    res = reg.execute_action("rotate_key_metadata", "alice", "k1", {"new_age": 0}, dry_run=True)
+    assert res["status"] == "simulated"
+    assert len(reg.audit_log) == before
