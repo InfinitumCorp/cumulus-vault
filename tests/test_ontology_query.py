@@ -135,3 +135,10 @@ def test_query_results_survive_persistence_round_trip(reg, tmp_path):
     assert reg2.aggregate_metric("rotation_age", group_by="link:SecretMetadata-has-KeyVersion", agg="max") == {
         "db": 50, "api": 100, "ci": 7}
     assert len(reg2.find_paths("AccessPolicy", "p1", "KeyVersion", "k3")) == 1
+
+
+def test_traverse_links_depth_limits(reg):
+    one = reg.traverse_links("Vault", "v1", depth=1)
+    two = reg.traverse_links("Vault", "v1", depth=2)
+    assert len(two) >= len(one) >= 1
+    assert reg.traverse_links("Vault", "v1", "Vault-contains-SecretMetadata", depth=1) is not None
