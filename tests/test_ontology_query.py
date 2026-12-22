@@ -135,3 +135,42 @@ def test_query_results_survive_persistence_round_trip(reg, tmp_path):
     assert reg2.aggregate_metric("rotation_age", group_by="link:SecretMetadata-has-KeyVersion", agg="max") == {
         "db": 50, "api": 100, "ci": 7}
     assert len(reg2.find_paths("AccessPolicy", "p1", "KeyVersion", "k3")) == 1
+
+
+def test_traverse_links_depth_limits(reg):
+    one = reg.traverse_links("Vault", "v1", depth=1)
+    two = reg.traverse_links("Vault", "v1", depth=2)
+    assert len(two) >= len(one) >= 1
+    assert reg.traverse_links("Vault", "v1", "Vault-contains-SecretMetadata", depth=1) is not None
+
+
+def test_find_paths_direction_and_link_type_filter(reg):
+    # Vault -> SecretMetadata is an "out" hop of Vault-contains-SecretMetadata.
+    out = reg.find_paths("Vault", "v1", "SecretMetadata", "db", max_depth=1, direction="out")
+    assert len(out) == 1 and out[0][0]["direction"] == "out"
+    assert reg.find_paths("Vault", "v1", "SecretMetadata", "db", max_depth=1, direction="in") == []
+    back = reg.find_paths("SecretMetadata", "db", "Vault", "v1", max_depth=1, direction="in")
+    assert len(back) == 1 and back[0][0]["direction"] == "in"
+    only = reg.find_paths("Vault", "v1", "KeyVersion", "k1", max_depth=3,
+                          link_types=["SecretMetadata-has-KeyVersion"])
+    assert only == []
+    full = reg.find_paths("Vault", "v1", "KeyVersion", "k1", max_depth=3)
+    assert full and len(full[0]) == 2
+
+
+def test_aggregate_metric_min_and_row_predicate(reg):
+    assert reg.aggregate_metric("rotation_age", agg="min") == {"_all": 7}
+    only_inf512 = reg.aggregate_metric("rotation_age", agg="count",
+                                       row_predicate=lambda o: o["algorithm"] == "inf512")
+    assert only_inf512 == {"_all": 3}
+    assert reg.aggregate_metric("rotation_age", agg="sum", row_predicate=lambda o: False) == {}
+
+
+def test_search_paging_edge_cases(reg):
+    assert reg.search_objects("KeyVersion", limit=0) == []
+    assert reg.search_objects("KeyVersion", offset=99) == []
+    with pytest.raises(SchemaError):
+        reg.search_objects("KeyVersion", offset=-1)
+    with pytest.raises(SchemaError):
+        reg.search_objects("Nope")
+    assert len(reg.search_objects("KeyVersion", limit=None, offset=1)) == 3
