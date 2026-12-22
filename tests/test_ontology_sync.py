@@ -121,3 +121,14 @@ def test_age_days_clamps_future_mtime_and_floors():
     from cumulus_vault.ontology_sync import _age_days
     assert _age_days(2000.0, 1000.0) == 0
     assert _age_days(0.0, 86400 * 3 + 5) == 3
+
+
+def test_sync_of_empty_vault_and_default_label_backup(tmp_path):
+    v = _vault(tmp_path)
+    reg = OntologyRegistry(tmp_path / "o.json")
+    empty = sync_vault(reg, v)
+    assert empty["secrets"] == 0 and empty["new_links"] == 0
+    assert reg.get_object("Vault", empty["vault_id"]) is not None
+    v.backup(_src(tmp_path, "nolabel", "x"))
+    after = sync_vault(reg, v)
+    assert after["secrets"] == 1 and after["audit_events"] >= 1  # default label is the archive name
