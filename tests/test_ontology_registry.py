@@ -244,3 +244,15 @@ def test_unknown_cardinality_rejected_and_not_persisted(tmp_path):
         reg.register_link_type(LinkType("bad_card", "Vault", "AuditEvent", "many-to-lots"))
     assert "bad_card" not in reg.link_types
     assert "bad_card" not in OntologyRegistry(p).link_types
+
+
+def test_impact_and_upstream_for_unknown_node_are_empty_and_depth_limited():
+    reg = OntologyRegistry()
+    assert reg.impact_analysis("no.such.node") == []
+    assert reg.upstream_lineage("no.such.node") == []
+    reg.add_lineage("src_a", "etl1", "mid_b")
+    reg.add_lineage("mid_b", "etl2", "out_c")
+    assert [r["node"] for r in reg.impact_report("src_a")] == ["mid_b", "out_c"]
+    assert [r["node"] for r in reg.impact_report("src_a", max_depth=1)] == ["mid_b"]
+    assert reg.impact_report("src_a", max_depth=0) == []
+    assert [r["node"] for r in reg.upstream_lineage("out_c")] == ["mid_b", "src_a"]
