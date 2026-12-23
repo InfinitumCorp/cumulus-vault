@@ -185,3 +185,11 @@ def test_put_object_missing_primary_key_rejected_and_not_persisted(tmp_path):
     with pytest.raises(SchemaError):
         reg.put_object("KeyVersion", {"rotation_age_days": 5, "algorithm": "inf512"})
     assert OntologyRegistry(p).search_objects("KeyVersion") == []
+
+
+def test_put_object_unknown_type_rejected_and_not_persisted(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    with pytest.raises(Exception):
+        reg.put_object("NoSuchType", {"id": "x"})
+    assert OntologyRegistry(p).search_objects("Vault") == []
