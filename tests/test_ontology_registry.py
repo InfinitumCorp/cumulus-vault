@@ -193,3 +193,10 @@ def test_put_object_unknown_type_rejected_and_not_persisted(tmp_path):
     with pytest.raises(Exception):
         reg.put_object("NoSuchType", {"id": "x"})
     assert OntologyRegistry(p).search_objects("Vault") == []
+
+
+def test_link_type_unknown_endpoint_rejected_and_not_registered():
+    reg = OntologyRegistry()
+    with pytest.raises(SchemaError):
+        reg.register_link_type(LinkType("ghost", "Vault", "NoSuchType", "one-to-many"))
+    assert "ghost" not in reg.link_types
