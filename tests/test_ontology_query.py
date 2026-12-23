@@ -182,3 +182,20 @@ def test_find_paths_same_endpoint_and_depth_cap(reg):
     assert reg.find_paths("Vault", "v1", "Vault", "v1", max_depth=3) == []
     with pytest.raises(SchemaError):
         reg.find_paths("Vault", "v1", "KeyVersion", "k1", max_depth=MAX_TRAVERSAL_DEPTH + 1)
+
+
+def test_sort_missing_values_last_both_directions(reg):
+    reg.put_object("KeyVersion", {"key_id": "k5", "algorithm": "inf512"})  # no rotation_age_days
+    asc = _ids(reg.search_objects("KeyVersion", sort_by="rotation_age_days"))
+    desc = _ids(reg.search_objects("KeyVersion", sort_by="rotation_age_days", descending=True))
+    assert asc[-1] == "k5" and desc[-1] == "k5"
+    assert asc[:4] == ["k4", "k1", "k2", "k3"]
+    with pytest.raises(SchemaError):
+        reg.search_objects("KeyVersion", sort_by="nope")
+
+
+def test_paging_over_sorted_filtered_results(reg):
+    page1 = _ids(reg.search_objects("KeyVersion", {"algorithm": "inf512"}, sort_by="rotation_age_days", limit=2))
+    page2 = _ids(reg.search_objects("KeyVersion", {"algorithm": "inf512"}, sort_by="rotation_age_days", limit=2, offset=2))
+    assert page1 == ["k4", "k1"] and page2 == ["k3"]
+    assert reg.search_objects("KeyVersion", sort_by="rotation_age_days", offset=99) == []

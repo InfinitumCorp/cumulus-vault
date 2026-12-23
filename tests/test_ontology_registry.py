@@ -235,3 +235,12 @@ def test_metric_errors_unknown_metric_agg_and_object():
         reg.aggregate_metric("rotation_age", agg="median")
     with pytest.raises(OntologyError, match="not found"):
         reg.compute_metric("rotation_age", "missing")
+
+
+def test_unknown_cardinality_rejected_and_not_persisted(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    with pytest.raises(SchemaError, match="cardinality"):
+        reg.register_link_type(LinkType("bad_card", "Vault", "AuditEvent", "many-to-lots"))
+    assert "bad_card" not in reg.link_types
+    assert "bad_card" not in OntologyRegistry(p).link_types
