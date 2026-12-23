@@ -132,3 +132,13 @@ def test_sync_of_empty_vault_and_default_label_backup(tmp_path):
     v.backup(_src(tmp_path, "nolabel", "x"))
     after = sync_vault(reg, v)
     assert after["secrets"] == 1 and after["audit_events"] >= 1  # default label is the archive name
+
+
+def test_vault_id_differs_per_home_and_is_16_hex(tmp_path):
+    a = _vault(tmp_path)
+    home = tmp_path / "home2"
+    b = Vault(home, LocalBackend(home / "store"))
+    b.init()
+    assert vault_id(a) != vault_id(b)
+    assert len(vault_id(a)) == 16
+    int(vault_id(a), 16)
