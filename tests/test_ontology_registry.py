@@ -138,3 +138,14 @@ def test_deprecation_persists_and_is_idempotent_on_reload(tmp_path):
     assert again.object_types["AuditEvent"].schema_version == 2
     with pytest.raises(SchemaError, match="deprecated"):
         again.put_object("AuditEvent", {"event_id": "e1"})
+
+
+def test_identical_reregistration_keeps_version_and_history(tmp_path):
+    import copy
+    reg = OntologyRegistry(tmp_path / "o.json")
+    ot = copy.deepcopy(reg.object_types["KeyVersion"])
+    v, n = ot.schema_version, len(reg.schema_history)
+    ot.schema_version = 99  # must be ignored when nothing else changed
+    reg.register_object_type(ot)
+    assert reg.object_types["KeyVersion"].schema_version == v
+    assert len(reg.schema_history) == n
