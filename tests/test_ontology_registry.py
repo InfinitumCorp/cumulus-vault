@@ -161,3 +161,19 @@ def test_link_unknown_type_and_missing_endpoints_rejected_and_not_persisted(tmp_
         reg.link_objects(lt.name, "missing-src", "missing-tgt")
     assert reg.links == []
     assert OntologyRegistry(p).links == []
+
+
+def test_unknown_metric_action_and_missing_targets_rejected(tmp_path):
+    from cumulus_vault.ontology import OntologyError
+    reg = OntologyRegistry(tmp_path / "o.json")
+    with pytest.raises(OntologyError, match="not registered"):
+        reg.compute_metric("nope", "x")
+    metric = next(iter(reg.metric_definitions.values()))
+    with pytest.raises(OntologyError, match="not found"):
+        reg.compute_metric(metric.name, "missing-pk")
+    with pytest.raises(PolicyError, match="not registered"):
+        reg.execute_action("nope", "alice", "x", {})
+    action = next(iter(reg.action_types.values()))
+    with pytest.raises(PolicyError, match="not found"):
+        reg.execute_action(action.name, "alice", "missing-pk", {}, dry_run=True)
+    assert reg.verify_audit_log()
