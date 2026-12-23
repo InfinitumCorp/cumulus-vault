@@ -256,3 +256,28 @@ def test_impact_and_upstream_for_unknown_node_are_empty_and_depth_limited():
     assert [r["node"] for r in reg.impact_report("src_a", max_depth=1)] == ["mid_b"]
     assert reg.impact_report("src_a", max_depth=0) == []
     assert [r["node"] for r in reg.upstream_lineage("out_c")] == ["mid_b", "src_a"]
+
+
+def test_dry_run_leaves_audit_log_and_state_unchanged_and_revoked_role_denied(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    reg.put_object("KeyVersion", {"key_id": "k9", "rotation_age_days": 5, "algorithm": "inf512"})
+    reg.grant_role("admin", "ontology_admin")
+    before = len(reg.audit_log)
+    res = reg.execute_action("rotate_key_metadata", "admin", "k9", {"new_age": 0}, dry_run=True)
+    assert res["status"] != "committed"
+    assert len(reg.audit_log) == before
+    assert reg.get_object("KeyVersion", "k9")["rotation_age_days"] == 5
+    reg.revoke_role("admin", "ontology_admin")
+    with pytest.raises(PolicyError):
+        reg.execute_action("rotate_key_metadata", "admin", "k9", {"new_age": 0})
+    assert reg.verify_audit_log()
+
+
+def test_put_object_same_pk_overwrites_single_row_and_persists(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    reg.put_object("KeyVersion", {"key_id": "kx", "rotation_age_days": 5, "algorithm": "inf512"})
+    reg.put_object("KeyVersion", {"key_id": "kx", "rotation_age_days": 9, "algorithm": "inf512"})
+    assert len(reg.objects["KeyVersion"]) == 1
+    assert OntologyRegistry(p).get_object("KeyVersion", "kx")["rotation_age_days"] == 9
