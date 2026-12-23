@@ -200,3 +200,15 @@ def test_link_type_unknown_endpoint_rejected_and_not_registered():
     with pytest.raises(SchemaError):
         reg.register_link_type(LinkType("ghost", "Vault", "NoSuchType", "one-to-many"))
     assert "ghost" not in reg.link_types
+
+
+def test_metric_action_unknown_type_and_deprecate_unknown_rejected(tmp_path):
+    from cumulus_vault.ontology import ActionType, MetricDefinition
+    reg = OntologyRegistry(tmp_path / "o.json")
+    with pytest.raises(SchemaError, match="not registered"):
+        reg.register_metric(MetricDefinition("m", "Nope", "d", lambda o: 1))
+    with pytest.raises(SchemaError, match="not registered"):
+        reg.register_action(ActionType("a", "Nope", {}))
+    with pytest.raises(SchemaError, match="not registered"):
+        reg.deprecate_object_type("Nope")
+    assert "m" not in reg.metric_definitions and "a" not in reg.action_types
