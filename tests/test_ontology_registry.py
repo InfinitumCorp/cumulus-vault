@@ -149,3 +149,15 @@ def test_identical_reregistration_keeps_version_and_history(tmp_path):
     reg.register_object_type(ot)
     assert reg.object_types["KeyVersion"].schema_version == v
     assert len(reg.schema_history) == n
+
+
+def test_link_unknown_type_and_missing_endpoints_rejected_and_not_persisted(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    with pytest.raises(SchemaError, match="not registered"):
+        reg.link_objects("NoSuchLink", "a", "b")
+    lt = next(iter(reg.link_types.values()))
+    with pytest.raises(SchemaError, match="not found"):
+        reg.link_objects(lt.name, "missing-src", "missing-tgt")
+    assert reg.links == []
+    assert OntologyRegistry(p).links == []
