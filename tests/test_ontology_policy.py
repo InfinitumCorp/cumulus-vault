@@ -136,3 +136,10 @@ def test_role_grant_revoke_idempotent_and_audited(reg):
     assert "ops2" not in reg.role_bindings
     assert len(reg.audit_log) == n0 + 2
     assert reg.verify_audit_log()
+
+
+def test_unknown_principal_denied_read_and_action(reg):
+    with pytest.raises(PolicyError):
+        reg.read_object("nobody", "KeyVersion", "k1")
+    with pytest.raises(PolicyError):
+        reg.execute_action("rotate_key_metadata", "nobody", "k1", {"new_age": 0})
