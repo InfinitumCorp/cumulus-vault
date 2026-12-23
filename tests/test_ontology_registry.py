@@ -222,3 +222,16 @@ def test_get_object_missing_returns_none_or_raises_consistently(tmp_path):
         assert isinstance(e, (SchemaError, KeyError))
     else:
         assert not r
+
+
+def test_metric_errors_unknown_metric_agg_and_object():
+    from cumulus_vault.ontology import OntologyError
+    reg = OntologyRegistry()
+    with pytest.raises(OntologyError, match="not registered"):
+        reg.aggregate_metric("nope")
+    with pytest.raises(OntologyError, match="not registered"):
+        reg.compute_metric("nope", "k")
+    with pytest.raises(SchemaError, match="Unknown aggregation"):
+        reg.aggregate_metric("rotation_age", agg="median")
+    with pytest.raises(OntologyError, match="not found"):
+        reg.compute_metric("rotation_age", "missing")

@@ -142,3 +142,16 @@ def test_vault_id_differs_per_home_and_is_16_hex(tmp_path):
     assert vault_id(a) != vault_id(b)
     assert len(vault_id(a)) == 16
     int(vault_id(a), 16)
+
+
+def test_sync_leaves_access_policies_and_their_links_alone(tmp_path):
+    v = _vault(tmp_path)
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v)
+    reg.put_object("AccessPolicy", {"policy_id": "p1", "principal": "alice", "permissions": "read"})
+    reg.link_objects("AccessPolicy-governs-Vault", "p1", out["vault_id"])
+    before = reg.get_object("AccessPolicy", "p1")
+    v.backup(_src(tmp_path, "d", "1"), label="d")
+    sync_vault(reg, v)
+    assert reg.get_object("AccessPolicy", "p1") == before
+    assert any(lk["link_type"] == "AccessPolicy-governs-Vault" and lk["source_pk"] == "p1" for lk in reg.links)
