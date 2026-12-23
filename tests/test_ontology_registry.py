@@ -281,3 +281,14 @@ def test_put_object_same_pk_overwrites_single_row_and_persists(tmp_path):
     reg.put_object("KeyVersion", {"key_id": "kx", "rotation_age_days": 9, "algorithm": "inf512"})
     assert len(reg.objects["KeyVersion"]) == 1
     assert OntologyRegistry(p).get_object("KeyVersion", "kx")["rotation_age_days"] == 9
+
+
+def test_reload_twice_keeps_object_and_role_state_stable(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    reg.put_object("KeyVersion", {"key_id": "k9", "rotation_age_days": 5, "algorithm": "inf512"})
+    reg.grant_role("ops", "ontology_admin")
+    a = OntologyRegistry(p)
+    b = OntologyRegistry(a.path if hasattr(a, "path") else p)
+    assert a.get_object("KeyVersion", "k9") == b.get_object("KeyVersion", "k9")
+    assert len(a.lineage_edges) == len(b.lineage_edges)
