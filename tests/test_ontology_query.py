@@ -192,3 +192,10 @@ def test_sort_missing_values_last_both_directions(reg):
     assert asc[:4] == ["k4", "k1", "k2", "k3"]
     with pytest.raises(SchemaError):
         reg.search_objects("KeyVersion", sort_by="nope")
+
+
+def test_paging_over_sorted_filtered_results(reg):
+    page1 = _ids(reg.search_objects("KeyVersion", {"algorithm": "inf512"}, sort_by="rotation_age_days", limit=2))
+    page2 = _ids(reg.search_objects("KeyVersion", {"algorithm": "inf512"}, sort_by="rotation_age_days", limit=2, offset=2))
+    assert page1 == ["k4", "k1"] and page2 == ["k3"]
+    assert reg.search_objects("KeyVersion", sort_by="rotation_age_days", offset=99) == []
