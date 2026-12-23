@@ -199,3 +199,11 @@ def test_paging_over_sorted_filtered_results(reg):
     page2 = _ids(reg.search_objects("KeyVersion", {"algorithm": "inf512"}, sort_by="rotation_age_days", limit=2, offset=2))
     assert page1 == ["k4", "k1"] and page2 == ["k3"]
     assert reg.search_objects("KeyVersion", sort_by="rotation_age_days", offset=99) == []
+
+
+def test_aggregate_unknown_agg_and_count_grouped(reg):
+    name = next(iter(reg.metric_definitions))
+    with pytest.raises(SchemaError):
+        reg.aggregate_metric(name, agg="median")
+    with pytest.raises(SchemaError):
+        reg.aggregate_metric(name, group_by="link:SecretMetadata-has-KeyVersion", agg="median")
