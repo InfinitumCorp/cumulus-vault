@@ -212,3 +212,13 @@ def test_metric_action_unknown_type_and_deprecate_unknown_rejected(tmp_path):
     with pytest.raises(SchemaError, match="not registered"):
         reg.deprecate_object_type("Nope")
     assert "m" not in reg.metric_definitions and "a" not in reg.action_types
+
+
+def test_get_object_missing_returns_none_or_raises_consistently(tmp_path):
+    reg = OntologyRegistry(tmp_path / "o.json")
+    try:
+        r = reg.get_object("KeyVersion", "nope")
+    except Exception as e:  # noqa: BLE001
+        assert isinstance(e, (SchemaError, KeyError))
+    else:
+        assert not r
