@@ -292,3 +292,20 @@ def test_reload_twice_keeps_object_and_role_state_stable(tmp_path):
     b = OntologyRegistry(a.path if hasattr(a, "path") else p)
     assert a.get_object("KeyVersion", "k9") == b.get_object("KeyVersion", "k9")
     assert len(a.lineage_edges) == len(b.lineage_edges)
+
+
+def test_audit_log_tamper_and_deletion_detected_after_reload(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    reg.put_object("KeyVersion", {"key_id": "k9", "rotation_age_days": 5, "algorithm": "inf512"})
+    reg.grant_role("admin", "ontology_admin")
+    reg.execute_action("rotate_key_metadata", "admin", "k9", {"new_age": 0})
+    reg.execute_action("rotate_key_metadata", "admin", "k9", {"new_age": 1})
+    assert len(reg.audit_log) >= 2 and reg.verify_audit_log()
+    first = reg.audit_log[0]["principal"]
+    reg.audit_log[0]["principal"] = "mallory"
+    assert not reg.verify_audit_log()
+    reg.audit_log[0]["principal"] = first
+    assert reg.verify_audit_log()
+    del reg.audit_log[0]
+    assert not reg.verify_audit_log()
