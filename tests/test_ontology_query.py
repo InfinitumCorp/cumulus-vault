@@ -174,3 +174,11 @@ def test_search_paging_edge_cases(reg):
     with pytest.raises(SchemaError):
         reg.search_objects("Nope")
     assert len(reg.search_objects("KeyVersion", limit=None, offset=1)) == 3
+
+
+def test_find_paths_same_endpoint_and_depth_cap(reg):
+    from cumulus_vault.ontology import MAX_TRAVERSAL_DEPTH
+    # simple paths never revisit the start, so source == target yields no path
+    assert reg.find_paths("Vault", "v1", "Vault", "v1", max_depth=3) == []
+    with pytest.raises(SchemaError):
+        reg.find_paths("Vault", "v1", "KeyVersion", "k1", max_depth=MAX_TRAVERSAL_DEPTH + 1)
