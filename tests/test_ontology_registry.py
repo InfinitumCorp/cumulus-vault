@@ -138,3 +138,87 @@ def test_deprecation_persists_and_is_idempotent_on_reload(tmp_path):
     assert again.object_types["AuditEvent"].schema_version == 2
     with pytest.raises(SchemaError, match="deprecated"):
         again.put_object("AuditEvent", {"event_id": "e1"})
+
+
+def test_identical_reregistration_keeps_version_and_history(tmp_path):
+    import copy
+    reg = OntologyRegistry(tmp_path / "o.json")
+    ot = copy.deepcopy(reg.object_types["KeyVersion"])
+    v, n = ot.schema_version, len(reg.schema_history)
+    ot.schema_version = 99  # must be ignored when nothing else changed
+    reg.register_object_type(ot)
+    assert reg.object_types["KeyVersion"].schema_version == v
+    assert len(reg.schema_history) == n
+
+
+def test_link_unknown_type_and_missing_endpoints_rejected_and_not_persisted(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    with pytest.raises(SchemaError, match="not registered"):
+        reg.link_objects("NoSuchLink", "a", "b")
+    lt = next(iter(reg.link_types.values()))
+    with pytest.raises(SchemaError, match="not found"):
+        reg.link_objects(lt.name, "missing-src", "missing-tgt")
+    assert reg.links == []
+    assert OntologyRegistry(p).links == []
+
+
+def test_unknown_metric_action_and_missing_targets_rejected(tmp_path):
+    from cumulus_vault.ontology import OntologyError
+    reg = OntologyRegistry(tmp_path / "o.json")
+    with pytest.raises(OntologyError, match="not registered"):
+        reg.compute_metric("nope", "x")
+    metric = next(iter(reg.metric_definitions.values()))
+    with pytest.raises(OntologyError, match="not found"):
+        reg.compute_metric(metric.name, "missing-pk")
+    with pytest.raises(PolicyError, match="not registered"):
+        reg.execute_action("nope", "alice", "x", {})
+    action = next(iter(reg.action_types.values()))
+    with pytest.raises(PolicyError, match="not found"):
+        reg.execute_action(action.name, "alice", "missing-pk", {}, dry_run=True)
+    assert reg.verify_audit_log()
+
+
+def test_put_object_missing_primary_key_rejected_and_not_persisted(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    with pytest.raises(SchemaError):
+        reg.put_object("KeyVersion", {"rotation_age_days": 5, "algorithm": "inf512"})
+    assert OntologyRegistry(p).search_objects("KeyVersion") == []
+
+
+def test_put_object_unknown_type_rejected_and_not_persisted(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    with pytest.raises(Exception):
+        reg.put_object("NoSuchType", {"id": "x"})
+    assert OntologyRegistry(p).search_objects("Vault") == []
+
+
+def test_link_type_unknown_endpoint_rejected_and_not_registered():
+    reg = OntologyRegistry()
+    with pytest.raises(SchemaError):
+        reg.register_link_type(LinkType("ghost", "Vault", "NoSuchType", "one-to-many"))
+    assert "ghost" not in reg.link_types
+
+
+def test_metric_action_unknown_type_and_deprecate_unknown_rejected(tmp_path):
+    from cumulus_vault.ontology import ActionType, MetricDefinition
+    reg = OntologyRegistry(tmp_path / "o.json")
+    with pytest.raises(SchemaError, match="not registered"):
+        reg.register_metric(MetricDefinition("m", "Nope", "d", lambda o: 1))
+    with pytest.raises(SchemaError, match="not registered"):
+        reg.register_action(ActionType("a", "Nope", {}))
+    with pytest.raises(SchemaError, match="not registered"):
+        reg.deprecate_object_type("Nope")
+    assert "m" not in reg.metric_definitions and "a" not in reg.action_types
+
+
+def test_get_object_missing_returns_none_or_raises_consistently(tmp_path):
+    reg = OntologyRegistry(tmp_path / "o.json")
+    try:
+        r = reg.get_object("KeyVersion", "nope")
+    except Exception as e:  # noqa: BLE001
+        assert isinstance(e, (SchemaError, KeyError))
+    else:
+        assert not r
