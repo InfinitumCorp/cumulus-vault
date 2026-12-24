@@ -4,7 +4,7 @@ import json
 import pytest
 
 from cumulus_vault.ontology import (
-    LinkType, ObjectType, OntologyRegistry, PolicyError, SchemaError,
+    LinkType, ObjectType, OntologyError, OntologyRegistry, PolicyError, SchemaError,
 )
 
 
@@ -309,3 +309,11 @@ def test_audit_log_tamper_and_deletion_detected_after_reload(tmp_path):
     assert reg.verify_audit_log()
     del reg.audit_log[0]
     assert not reg.verify_audit_log()
+
+
+def test_compute_metric_unknown_metric_and_missing_object_raise(tmp_path):
+    reg = OntologyRegistry(tmp_path / "o.json")
+    with pytest.raises(OntologyError):
+        reg.compute_metric("no_such_metric", "k1")
+    with pytest.raises(OntologyError):
+        reg.compute_metric("rotation_age", "missing-key")
