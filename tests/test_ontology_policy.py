@@ -143,3 +143,10 @@ def test_unknown_principal_denied_read_and_action(reg):
         reg.read_object("nobody", "KeyVersion", "k1")
     with pytest.raises(PolicyError):
         reg.execute_action("rotate_key_metadata", "nobody", "k1", {"new_age": 0})
+
+
+def test_cross_vault_rotate_denied_and_unaudited(reg):
+    with pytest.raises(PolicyError):
+        reg.execute_action("rotate_key_metadata", "alice", "k2", {"new_age": 0})
+    assert reg.get_object("KeyVersion", "k2")["rotation_age_days"] == 10
+    assert reg.audit_log == []

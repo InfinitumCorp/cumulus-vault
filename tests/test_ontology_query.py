@@ -217,3 +217,22 @@ def test_search_unknown_type_and_negative_offset_rejected_or_empty(reg):
 
 def test_search_filter_no_match_returns_empty(reg):
     assert reg.search_objects("KeyVersion", {"rotation_age_days": {"gt": 10000}}) == []
+
+
+def test_find_paths_link_type_filter_and_max_paths(reg):
+    # Restricting to a link type that cannot bridge the endpoints yields no path.
+    assert reg.find_paths("AccessPolicy", "p1", "KeyVersion", "k2", max_depth=3,
+                          link_types=["SecretMetadata-has-KeyVersion"]) == []
+    # Unknown link type is rejected.
+    with pytest.raises(SchemaError):
+        reg.find_paths("AccessPolicy", "p1", "Vault", "v1", link_types=["nope"])
+    # max_paths caps the number of returned paths.
+    got = reg.find_paths("AccessPolicy", "p1", "Vault", "v1", max_depth=3, max_paths=1)
+    assert len(got) == 1
+
+
+def test_traverse_links_depth_monotonic_and_unlinked_vault(reg):
+    reg.put_object("Vault", {"vault_id": "v3", "name": "Empty", "created_at": 3.0})
+    assert len(reg.traverse_links("Vault", "v3", depth=2)) == 0
+    sizes = [len(reg.traverse_links("Vault", "v1", depth=d)) for d in (1, 2, 3)]
+    assert sizes == sorted(sizes)

@@ -155,3 +155,11 @@ def test_sync_leaves_access_policies_and_their_links_alone(tmp_path):
     sync_vault(reg, v)
     assert reg.get_object("AccessPolicy", "p1") == before
     assert any(lk["link_type"] == "AccessPolicy-governs-Vault" and lk["source_pk"] == "p1" for lk in reg.links)
+
+
+def test_sync_explicit_now_gives_deterministic_age(tmp_path):
+    v = _vault(tmp_path)
+    mtime = v.key_path.stat().st_mtime
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v, now=mtime + 5 * 86400 + 100)
+    assert reg.get_object("KeyVersion", "current")["rotation_age_days"] == 5
