@@ -213,3 +213,7 @@ def test_search_unknown_type_and_negative_offset_rejected_or_empty(reg):
     with pytest.raises(OntologyError):
         reg.search_objects("NoSuchType")
     assert reg.search_objects("KeyVersion", {"algorithm": "nope"}) == []
+
+
+def test_search_filter_no_match_returns_empty(reg):
+    assert reg.search_objects("KeyVersion", {"rotation_age_days": {"gt": 10000}}) == []
