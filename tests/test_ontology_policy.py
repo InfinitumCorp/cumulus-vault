@@ -150,3 +150,13 @@ def test_cross_vault_rotate_denied_and_unaudited(reg):
         reg.execute_action("rotate_key_metadata", "alice", "k2", {"new_age": 0})
     assert reg.get_object("KeyVersion", "k2")["rotation_age_days"] == 10
     assert reg.audit_log == []
+
+
+def test_revoked_role_persists_across_reload(reg, tmp_path):
+    reg.grant_role("ops3", "key_operator")
+    reg.revoke_role("ops3", "key_operator")
+    again = OntologyRegistry(tmp_path / "o.json")
+    assert "ops3" not in again.role_bindings
+    with pytest.raises(PolicyError):
+        again.execute_action("rotate_key_metadata", "ops3", "k2", {"new_age": 1})
+    assert again.verify_audit_log()
