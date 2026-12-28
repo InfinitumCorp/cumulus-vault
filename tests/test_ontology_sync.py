@@ -307,3 +307,17 @@ def test_key_versions_tolerate_file_vanishing_mid_sync(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "stat", flaky)
     assert all(k["key_id"] != "current" for k in ontology_sync._key_versions(v, time.time()))
+
+
+def test_repeat_sync_returns_same_counts_with_no_new_links_and_leaves_file_bytes_unchanged(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "docs", "x"), label="docs")
+    path = tmp_path / "o.json"
+    reg = OntologyRegistry(path)
+    now = v.key_path.stat().st_mtime + 86400
+    first = sync_vault(reg, v, now=now)
+    before = path.read_bytes()
+    second = sync_vault(OntologyRegistry(path), v, now=now)
+    assert first["new_links"] > 0 and second["new_links"] == 0
+    assert {k: v for k, v in second.items() if k != "new_links"} == {k: v for k, v in first.items() if k != "new_links"}
+    assert path.read_bytes() == before
