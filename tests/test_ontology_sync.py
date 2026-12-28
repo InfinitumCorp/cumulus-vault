@@ -358,3 +358,18 @@ def test_sync_never_opens_or_reads_key_files(tmp_path, monkeypatch):
     monkeypatch.undo()
     assert touched == []
     assert out["key_versions"] == 2
+
+
+def test_audit_event_without_integer_created_at_gets_zero_timestamp(tmp_path, monkeypatch):
+    v = _vault(tmp_path)
+    entries = [{"seq": 1, "type": "backup", "label": "a"},
+               {"seq": 2, "type": "backup", "label": "b", "created_at": "soon"},
+               {"seq": 3, "type": "backup", "label": "c", "created_at": 42}]
+    monkeypatch.setattr(type(v.ledger), "entries", lambda self: entries)
+    monkeypatch.setattr(Vault, "_pruned_seqs", lambda self, e: set())
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v, now=500.0)
+    assert reg.get_object("AuditEvent", "ledger-1")["timestamp"] == 0.0
+    assert reg.get_object("AuditEvent", "ledger-2")["timestamp"] == 0.0
+    assert reg.get_object("AuditEvent", "ledger-3")["timestamp"] == 42.0
+    assert reg.get_object("Vault", vault_id(v))["created_at"] == 42.0
