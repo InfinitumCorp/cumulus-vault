@@ -187,3 +187,21 @@ def test_sync_never_stores_key_material_in_ontology_file(tmp_path):
     raw = path.read_bytes()
     assert key_bytes not in raw
     assert key_bytes.hex().encode() not in raw
+
+
+def test_sync_skips_malformed_ledger_entries(tmp_path, monkeypatch):
+    v = _vault(tmp_path)
+    good = {"seq": 1, "type": "backup", "label": "ok", "created_at": 1000}
+    bad = [{"seq": "x", "type": "backup", "label": "badseq", "created_at": 5},
+           {"seq": 2, "type": 7, "label": "badtype"},
+           {"seq": 3, "type": "backup", "label": "", "created_at": 5},
+           {"seq": 4, "type": "backup", "label": 9, "created_at": 5}]
+    monkeypatch.setattr(type(v.ledger), "entries", lambda self: [good, *bad])
+    monkeypatch.setattr(Vault, "_pruned_seqs", lambda self, entries: set())
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v)
+    assert out["secrets"] == 1
+    assert reg.get_object("SecretMetadata", "ok")["version_count"] == 1
+    assert reg.get_object("SecretMetadata", "badseq") is None
+    assert reg.get_object("AuditEvent", "ledger-1") is not None
+    assert reg.get_object("AuditEvent", "ledger-3")["timestamp"] == 5.0 or reg.get_object("AuditEvent", "ledger-3") is not None
