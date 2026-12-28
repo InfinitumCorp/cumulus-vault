@@ -249,3 +249,16 @@ def test_retired_keys_with_equal_mtime_are_numbered_by_name(tmp_path):
     again = sorted(o["key_id"] for o in OntologyRegistry(tmp_path / "o.json").search_objects("KeyVersion"))
     assert first == again
     assert {"retired-1", "retired-2", "retired-3"} <= set(first)
+
+
+def test_vault_created_at_is_earliest_ledger_timestamp_and_stable_on_resync(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "a", "1"), label="a")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v, now=time.time())
+    first = reg.get_object("Vault", vault_id(v))["created_at"]
+    expected = min(e["created_at"] for e in v.ledger.entries())
+    assert first == expected
+    v.backup(_src(tmp_path, "b", "2"), label="b")
+    sync_vault(reg, v, now=time.time())
+    assert reg.get_object("Vault", vault_id(v))["created_at"] == first
