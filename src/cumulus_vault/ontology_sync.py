@@ -61,11 +61,12 @@ def sync_vault(registry: OntologyRegistry, vault: Vault, *, now: float | None = 
 
     labels: dict[str, dict[str, int]] = {}
     for e in entries:
-        if e.get("type") != "backup" or not isinstance(e.get("label"), str) or not e["label"]:
+        if (e.get("type") != "backup" or not is_int(e.get("seq"))
+                or not isinstance(e.get("label"), str) or not e["label"]):
             continue
         c = labels.setdefault(e["label"], {"total": 0, "live": 0})
         c["total"] += 1
-        if not (is_int(e.get("seq")) and e["seq"] in pruned):
+        if e["seq"] not in pruned:
             c["live"] += 1
     linked = {(lk["source_pk"], lk["target_pk"]) for lk in registry.links
               if lk["link_type"] == "Vault-contains-SecretMetadata"}

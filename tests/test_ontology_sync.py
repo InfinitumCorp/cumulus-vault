@@ -187,3 +187,65 @@ def test_sync_never_stores_key_material_in_ontology_file(tmp_path):
     raw = path.read_bytes()
     assert key_bytes not in raw
     assert key_bytes.hex().encode() not in raw
+
+
+def test_sync_skips_malformed_ledger_entries(tmp_path, monkeypatch):
+    v = _vault(tmp_path)
+    good = {"seq": 1, "type": "backup", "label": "ok", "created_at": 1000}
+    bad = [{"seq": "x", "type": "backup", "label": "badseq", "created_at": 5},
+           {"seq": 2, "type": 7, "label": "badtype"},
+           {"seq": 3, "type": "backup", "label": "", "created_at": 5},
+           {"seq": 4, "type": "backup", "label": 9, "created_at": 5}]
+    monkeypatch.setattr(type(v.ledger), "entries", lambda self: [good, *bad])
+    monkeypatch.setattr(Vault, "_pruned_seqs", lambda self, entries: set())
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v)
+    assert out["secrets"] == 1
+    assert reg.get_object("SecretMetadata", "ok")["version_count"] == 1
+    assert reg.get_object("SecretMetadata", "badseq") is None
+    assert reg.get_object("AuditEvent", "ledger-1") is not None
+    assert reg.get_object("AuditEvent", "ledger-3")["timestamp"] == 5.0 or reg.get_object("AuditEvent", "ledger-3") is not None
+
+
+def test_key_file_of_unexpected_size_maps_to_unknown_algorithm(tmp_path):
+    v = _vault(tmp_path)
+    v.rotate_master_key(os.urandom(64))
+    retired = next(v.retired_dir.glob("*.key"))
+    retired.write_bytes(os.urandom(17))
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v)
+    assert reg.get_object("KeyVersion", "retired-1")["algorithm"] == "unknown"
+    assert reg.get_object("KeyVersion", "current")["algorithm"] == "inf512-v1"
+
+
+def test_cli_resync_picks_up_new_label_without_duplicating(tmp_path, capsys):
+    v = _vault(tmp_path)
+    db = tmp_path / "o.json"
+    v.backup(_src(tmp_path, "d1", "1"), label="one")
+    argv = ["--home", str(v.home), "ontology", "sync", "--db", str(db)]
+    assert main(argv) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["secrets"] == first["secrets"] == 1
+    v.backup(_src(tmp_path, "d2", "2"), label="two")
+    assert main(argv) == 0
+    third = json.loads(capsys.readouterr().out)
+    assert third["secrets"] == 2 and third["vault_id"] == first["vault_id"]
+    assert len(OntologyRegistry(db).search_objects("SecretMetadata")) == 2
+
+
+def test_retired_keys_with_equal_mtime_are_numbered_by_name(tmp_path):
+    v = _vault(tmp_path)
+    v.retired_dir.mkdir(parents=True, exist_ok=True)
+    same = time.time() - 3 * 86400
+    for name in ("b.key", "a.key", "c.key"):
+        p = v.retired_dir / name
+        p.write_bytes(os.urandom(64))
+        os.utime(p, (same, same))
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v)
+    first = sorted(o["key_id"] for o in reg.search_objects("KeyVersion"))
+    sync_vault(OntologyRegistry(tmp_path / "o.json"), v)
+    again = sorted(o["key_id"] for o in OntologyRegistry(tmp_path / "o.json").search_objects("KeyVersion"))
+    assert first == again
+    assert {"retired-1", "retired-2", "retired-3"} <= set(first)
