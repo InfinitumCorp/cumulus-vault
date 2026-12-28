@@ -321,3 +321,40 @@ def test_repeat_sync_returns_same_counts_with_no_new_links_and_leaves_file_bytes
     assert first["new_links"] > 0 and second["new_links"] == 0
     assert {k: v for k, v in second.items() if k != "new_links"} == {k: v for k, v in first.items() if k != "new_links"}
     assert path.read_bytes() == before
+
+
+def test_sync_never_opens_or_reads_key_files(tmp_path, monkeypatch):
+    import builtins
+    from pathlib import Path
+
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "s1", "alpha"), label="one")
+    v.rotate_master_key(os.urandom(64))
+    key_files = {str(v.key_path.resolve())} | {str(p.resolve()) for p in v.retired_dir.glob("*.key")}
+    assert len(key_files) >= 2
+    touched = []
+    real_open, real_rb, real_rt = builtins.open, Path.read_bytes, Path.read_text
+
+    def spy_open(f, *a, **k):
+        if str(f) in key_files or (isinstance(f, (str, Path)) and str(Path(f).resolve()) in key_files):
+            touched.append(str(f))
+        return real_open(f, *a, **k)
+
+    def spy_rb(self, *a, **k):
+        if str(self.resolve()) in key_files:
+            touched.append(str(self))
+        return real_rb(self, *a, **k)
+
+    def spy_rt(self, *a, **k):
+        if str(self.resolve()) in key_files:
+            touched.append(str(self))
+        return real_rt(self, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", spy_open)
+    monkeypatch.setattr(Path, "read_bytes", spy_rb)
+    monkeypatch.setattr(Path, "read_text", spy_rt)
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v)
+    monkeypatch.undo()
+    assert touched == []
+    assert out["key_versions"] == 2
