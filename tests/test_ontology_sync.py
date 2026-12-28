@@ -373,3 +373,18 @@ def test_audit_event_without_integer_created_at_gets_zero_timestamp(tmp_path, mo
     assert reg.get_object("AuditEvent", "ledger-2")["timestamp"] == 0.0
     assert reg.get_object("AuditEvent", "ledger-3")["timestamp"] == 42.0
     assert reg.get_object("Vault", vault_id(v))["created_at"] == 42.0
+
+
+def test_boolean_created_at_and_seq_are_not_treated_as_integers(tmp_path, monkeypatch):
+    v = _vault(tmp_path)
+    entries = [{"seq": True, "type": "backup", "label": "x", "created_at": 7},
+               {"seq": 5, "type": "backup", "label": "y", "created_at": True}]
+    monkeypatch.setattr(type(v.ledger), "entries", lambda self: entries)
+    monkeypatch.setattr(Vault, "_pruned_seqs", lambda self, e: set())
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v, now=500.0)
+    assert out["audit_events"] == 1 and out["secrets"] == 1
+    assert reg.get_object("AuditEvent", "ledger-5")["timestamp"] == 0.0
+    assert reg.get_object("AuditEvent", "ledger-True") is None
+    assert reg.get_object("SecretMetadata", "x") is None
+    assert reg.get_object("Vault", vault_id(v))["created_at"] == 7.0
