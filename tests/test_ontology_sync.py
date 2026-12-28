@@ -388,3 +388,18 @@ def test_boolean_created_at_and_seq_are_not_treated_as_integers(tmp_path, monkey
     assert reg.get_object("AuditEvent", "ledger-True") is None
     assert reg.get_object("SecretMetadata", "x") is None
     assert reg.get_object("Vault", vault_id(v))["created_at"] == 7.0
+
+
+def test_non_backup_entries_become_audit_events_but_never_secret_metadata(tmp_path, monkeypatch):
+    v = _vault(tmp_path)
+    entries = [{"seq": 1, "type": "backup", "label": "ok", "created_at": 10},
+               {"seq": 2, "type": "prune", "label": "ok", "created_at": 20},
+               {"seq": 3, "type": "restore", "label": "other", "created_at": 30}]
+    monkeypatch.setattr(type(v.ledger), "entries", lambda self: entries)
+    monkeypatch.setattr(Vault, "_pruned_seqs", lambda self, e: set())
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v)
+    assert out["secrets"] == 1 and out["audit_events"] == 3
+    assert reg.get_object("SecretMetadata", "other") is None
+    assert reg.get_object("SecretMetadata", "ok")["version_count"] == 1
+    assert reg.get_object("AuditEvent", "ledger-3")["action"] == "restore"
