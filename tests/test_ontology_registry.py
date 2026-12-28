@@ -317,3 +317,16 @@ def test_compute_metric_unknown_metric_and_missing_object_raise(tmp_path):
         reg.compute_metric("no_such_metric", "k1")
     with pytest.raises(OntologyError):
         reg.compute_metric("rotation_age", "missing-key")
+
+
+def test_invalid_reregistration_leaves_type_and_file_untouched(tmp_path):
+    p = tmp_path / "o.json"
+    reg = OntologyRegistry(p)
+    before_file = p.read_bytes()
+    before = reg.object_types["Vault"]
+    bad = ObjectType("Vault", "missing_pk", dict(before.properties))
+    with pytest.raises(SchemaError):
+        reg.register_object_type(bad)
+    assert reg.object_types["Vault"] is before
+    assert reg.schema_history == []
+    assert p.read_bytes() == before_file

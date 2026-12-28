@@ -92,5 +92,10 @@ def sync_vault(registry: OntologyRegistry, vault: Vault, *, now: float | None = 
         ts = float(e["created_at"]) if is_int(e.get("created_at")) else 0.0
         registry.put_object("AuditEvent", {"event_id": f"ledger-{e['seq']}", "action": e["type"], "timestamp": ts})
         events += 1
+    for up, how, down in (("vault:ledger", "sync_vault: backup labels", "SecretMetadata"),
+                          ("vault:ledger", "sync_vault: ledger entries", "AuditEvent"),
+                          ("vault:key-files", "sync_vault: key file stat (age, size only)", "KeyVersion"),
+                          ("vault:home", "sync_vault: vault directory", "Vault")):
+        registry.add_lineage(up, how, down, upstream_kind="source", recorded_by="ontology_sync")
     return {"vault_id": vid, "secrets": len(labels), "key_versions": len(keys),
             "audit_events": events, "new_links": new_links}

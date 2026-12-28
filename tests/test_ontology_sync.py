@@ -163,3 +163,27 @@ def test_sync_explicit_now_gives_deterministic_age(tmp_path):
     reg = OntologyRegistry(tmp_path / "o.json")
     sync_vault(reg, v, now=mtime + 5 * 86400 + 100)
     assert reg.get_object("KeyVersion", "current")["rotation_age_days"] == 5
+
+
+def test_sync_records_idempotent_source_lineage(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "docs", "x"), label="docs")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v, now=time.time())
+    n = len(reg.lineage_edges)
+    sync_vault(reg, v, now=time.time())
+    assert len(reg.lineage_edges) == n
+    assert "vault:ledger" in {u["node"] for u in reg.upstream_lineage("AuditEvent")}
+    assert len([e for e in reg.lineage_edges if e.get("recorded_by") == "ontology_sync"]) == 4
+
+
+def test_sync_never_stores_key_material_in_ontology_file(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "docs", "x"), label="docs")
+    path = tmp_path / "o.json"
+    reg = OntologyRegistry(path)
+    sync_vault(reg, v, now=time.time())
+    key_bytes = v.key_path.read_bytes()
+    raw = path.read_bytes()
+    assert key_bytes not in raw
+    assert key_bytes.hex().encode() not in raw
