@@ -13,6 +13,10 @@ Mapping (all read-only on the vault; key files are only ``stat``-ed, never read)
 Objects are upserted and never deleted, so history survives a prune. The sync is idempotent.
 KeyVersions are not linked to SecretMetadata because a backup does not record which key
 sealed it; inventing that link would be false provenance.
+
+Known limit: KeyVersion ids ("current", "retired-N") and AuditEvent ids ("ledger-<seq>") are not
+namespaced per vault, so sync one vault per registry file; syncing a second vault into the same
+registry overwrites those objects. SecretMetadata is protected (see sync_vault).
 """
 from __future__ import annotations
 
