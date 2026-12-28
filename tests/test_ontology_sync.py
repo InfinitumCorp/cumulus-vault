@@ -232,3 +232,20 @@ def test_cli_resync_picks_up_new_label_without_duplicating(tmp_path, capsys):
     third = json.loads(capsys.readouterr().out)
     assert third["secrets"] == 2 and third["vault_id"] == first["vault_id"]
     assert len(OntologyRegistry(db).search_objects("SecretMetadata")) == 2
+
+
+def test_retired_keys_with_equal_mtime_are_numbered_by_name(tmp_path):
+    v = _vault(tmp_path)
+    v.retired_dir.mkdir(parents=True, exist_ok=True)
+    same = time.time() - 3 * 86400
+    for name in ("b.key", "a.key", "c.key"):
+        p = v.retired_dir / name
+        p.write_bytes(os.urandom(64))
+        os.utime(p, (same, same))
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v)
+    first = sorted(o["key_id"] for o in reg.search_objects("KeyVersion"))
+    sync_vault(OntologyRegistry(tmp_path / "o.json"), v)
+    again = sorted(o["key_id"] for o in OntologyRegistry(tmp_path / "o.json").search_objects("KeyVersion"))
+    assert first == again
+    assert {"retired-1", "retired-2", "retired-3"} <= set(first)
