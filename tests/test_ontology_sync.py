@@ -403,3 +403,17 @@ def test_non_backup_entries_become_audit_events_but_never_secret_metadata(tmp_pa
     assert reg.get_object("SecretMetadata", "other") is None
     assert reg.get_object("SecretMetadata", "ok")["version_count"] == 1
     assert reg.get_object("AuditEvent", "ledger-3")["action"] == "restore"
+
+
+def test_second_vault_does_not_overwrite_metadata_of_label_owned_by_first(tmp_path):
+    a = _vault(tmp_path / "a") if (tmp_path / "a").mkdir() is None else None
+    b = _vault(tmp_path / "b") if (tmp_path / "b").mkdir() is None else None
+    a.backup(_src(tmp_path, "s1", "1"), label="docs")
+    a.backup(_src(tmp_path, "s2", "2"), label="docs")
+    b.backup(_src(tmp_path, "s3", "3"), label="docs")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, a, now=time.time())
+    sync_vault(reg, b, now=time.time())
+    assert reg.get_object("SecretMetadata", "docs")["version_count"] == 2
+    owners = [lk["source_pk"] for lk in reg.links if lk["link_type"] == "Vault-contains-SecretMetadata"]
+    assert owners == [vault_id(a)]

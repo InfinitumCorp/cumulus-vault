@@ -87,7 +87,12 @@ def sync_vault(registry: OntologyRegistry, vault: Vault, *, now: float | None = 
     linked = {(lk["source_pk"], lk["target_pk"]) for lk in registry.links
               if lk["link_type"] == "Vault-contains-SecretMetadata"}
     new_links = 0
+    owned_elsewhere = {lk["target_pk"] for lk in registry.links
+                       if lk["link_type"] == "Vault-contains-SecretMetadata" and lk["source_pk"] != vid}
     for label, c in sorted(labels.items()):
+        if label in owned_elsewhere:
+            # one-to-many: never overwrite metadata owned by another vault
+            continue
         registry.put_object("SecretMetadata", {"secret_name": label, "version_count": c["total"],
                                                "status": "live" if c["live"] else "pruned"})
         if (vid, label) not in linked:
