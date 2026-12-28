@@ -276,3 +276,18 @@ def test_audit_events_match_ledger_entries_one_to_one_and_stay_stable(tmp_path):
     sync_vault(reg, v, now=time.time())
     for e in entries:
         assert reg.get_object("AuditEvent", f"ledger-{e['seq']}")["action"] == e["type"]
+
+
+def test_pruned_label_returns_to_live_when_backed_up_again(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "old", "1"), label="old")
+    v.backup(_src(tmp_path, "new", "2"), label="new")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v)
+    v.prune(keep_last=1, apply=True)
+    sync_vault(reg, v)
+    assert reg.get_object("SecretMetadata", "old")["status"] == "pruned"
+    v.backup(_src(tmp_path, "old2", "3"), label="old")
+    sync_vault(reg, v)
+    assert reg.get_object("SecretMetadata", "old")["status"] == "live"
+    assert reg.get_object("SecretMetadata", "old")["version_count"] >= 1
