@@ -31,6 +31,12 @@ def vault_id(vault: Vault) -> str:
     return hashlib.sha256(str(vault.home.resolve()).encode()).hexdigest()[:16]
 
 
+def _entry_ts(entry: dict[str, Any]) -> float | None:
+    """Ledger created_at as float, or None when absent/non-integer (bools rejected)."""
+    v = entry.get("created_at")
+    return float(v) if is_int(v) else None
+
+
 def _age_days(mtime: float, now: float) -> int:
     return max(0, int((now - mtime) // 86400))
 
@@ -66,7 +72,7 @@ def sync_vault(registry: OntologyRegistry, vault: Vault, *, now: float | None = 
     entries = vault.ledger.entries()
     pruned = vault._pruned_seqs(entries)
     vid = vault_id(vault)
-    created = min((float(e["created_at"]) for e in entries if is_int(e.get("created_at"))), default=now)
+    created = min((t for t in map(_entry_ts, entries) if t is not None), default=now)
     registry.put_object("Vault", {"vault_id": vid, "name": vault.home.resolve().name or "vault", "created_at": created})
 
     labels: dict[str, dict[str, int]] = {}
@@ -100,7 +106,7 @@ def sync_vault(registry: OntologyRegistry, vault: Vault, *, now: float | None = 
     for e in entries:
         if not is_int(e.get("seq")) or not isinstance(e.get("type"), str):
             continue
-        ts = float(e["created_at"]) if is_int(e.get("created_at")) else 0.0
+        ts = _entry_ts(e) or 0.0
         registry.put_object("AuditEvent", {"event_id": f"ledger-{e['seq']}", "action": e["type"], "timestamp": ts})
         events += 1
     for up, how, down in (("vault:ledger", "sync_vault: backup labels", "SecretMetadata"),
