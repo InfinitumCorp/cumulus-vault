@@ -21,7 +21,7 @@ import time
 from typing import Any
 
 from .ledger import is_int
-from .ontology import OntologyRegistry
+from .ontology import OntologyRegistry, SchemaError
 from .vault import Vault
 
 _KEY_FORMATS = {64: "inf512-v1", 32: "legacy-256"}
@@ -78,7 +78,7 @@ def sync_vault(registry: OntologyRegistry, vault: Vault, *, now: float | None = 
             try:
                 registry.link_objects("Vault-contains-SecretMetadata", vid, label)
                 new_links += 1
-            except Exception:
+            except SchemaError:
                 # one-to-many: a label already owned by another vault stays with it
                 pass
 
