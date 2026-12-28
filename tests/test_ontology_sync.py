@@ -262,3 +262,17 @@ def test_vault_created_at_is_earliest_ledger_timestamp_and_stable_on_resync(tmp_
     v.backup(_src(tmp_path, "b", "2"), label="b")
     sync_vault(reg, v, now=time.time())
     assert reg.get_object("Vault", vault_id(v))["created_at"] == first
+
+
+def test_audit_events_match_ledger_entries_one_to_one_and_stay_stable(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "a", "1"), label="a")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v, now=time.time())
+    entries = v.ledger.entries()
+    for e in entries:
+        obj = reg.get_object("AuditEvent", f"ledger-{e['seq']}")
+        assert obj["action"] == e["type"]
+    sync_vault(reg, v, now=time.time())
+    for e in entries:
+        assert reg.get_object("AuditEvent", f"ledger-{e['seq']}")["action"] == e["type"]
