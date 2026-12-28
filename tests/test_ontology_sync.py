@@ -216,3 +216,19 @@ def test_key_file_of_unexpected_size_maps_to_unknown_algorithm(tmp_path):
     sync_vault(reg, v)
     assert reg.get_object("KeyVersion", "retired-1")["algorithm"] == "unknown"
     assert reg.get_object("KeyVersion", "current")["algorithm"] == "inf512-v1"
+
+
+def test_cli_resync_picks_up_new_label_without_duplicating(tmp_path, capsys):
+    v = _vault(tmp_path)
+    db = tmp_path / "o.json"
+    v.backup(_src(tmp_path, "d1", "1"), label="one")
+    argv = ["--home", str(v.home), "ontology", "sync", "--db", str(db)]
+    assert main(argv) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["secrets"] == first["secrets"] == 1
+    v.backup(_src(tmp_path, "d2", "2"), label="two")
+    assert main(argv) == 0
+    third = json.loads(capsys.readouterr().out)
+    assert third["secrets"] == 2 and third["vault_id"] == first["vault_id"]
+    assert len(OntologyRegistry(db).search_objects("SecretMetadata")) == 2
