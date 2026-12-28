@@ -291,3 +291,19 @@ def test_pruned_label_returns_to_live_when_backed_up_again(tmp_path):
     sync_vault(reg, v)
     assert reg.get_object("SecretMetadata", "old")["status"] == "live"
     assert reg.get_object("SecretMetadata", "old")["version_count"] >= 1
+
+
+def test_key_versions_tolerate_file_vanishing_mid_sync(tmp_path, monkeypatch):
+    from pathlib import Path
+    from cumulus_vault import ontology_sync
+
+    v = _vault(tmp_path)
+    real = Path.stat
+
+    def flaky(self, *a, **k):
+        if self.name == "current.key" or self == v.key_path:
+            raise FileNotFoundError(self)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "stat", flaky)
+    assert all(k["key_id"] != "current" for k in ontology_sync._key_versions(v, time.time()))

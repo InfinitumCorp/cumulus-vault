@@ -35,16 +35,26 @@ def _age_days(mtime: float, now: float) -> int:
     return max(0, int((now - mtime) // 86400))
 
 
+def _stat_or_none(path):
+    try:
+        return path.stat()
+    except OSError:  # file rotated away mid-sync
+        return None
+
+
 def _key_versions(vault: Vault, now: float) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
-    retired = sorted(vault.retired_dir.glob("*.key"), key=lambda p: (p.stat().st_mtime, p.name)) \
-        if vault.retired_dir.is_dir() else []
-    for i, path in enumerate(retired, start=1):
-        st = path.stat()
+    stats = []
+    if vault.retired_dir.is_dir():
+        for path in vault.retired_dir.glob("*.key"):
+            st = _stat_or_none(path)
+            if st is not None:
+                stats.append((st.st_mtime, path.name, st))
+    for i, (_, _, st) in enumerate(sorted(stats, key=lambda t: (t[0], t[1])), start=1):
         found.append({"key_id": f"retired-{i}", "rotation_age_days": _age_days(st.st_mtime, now),
                       "algorithm": _KEY_FORMATS.get(st.st_size, "unknown")})
-    if vault.key_path.exists():
-        st = vault.key_path.stat()
+    st = _stat_or_none(vault.key_path)
+    if st is not None:
         found.append({"key_id": "current", "rotation_age_days": _age_days(st.st_mtime, now),
                       "algorithm": _KEY_FORMATS.get(st.st_size, "unknown")})
     return found
