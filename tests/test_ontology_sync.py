@@ -205,3 +205,14 @@ def test_sync_skips_malformed_ledger_entries(tmp_path, monkeypatch):
     assert reg.get_object("SecretMetadata", "badseq") is None
     assert reg.get_object("AuditEvent", "ledger-1") is not None
     assert reg.get_object("AuditEvent", "ledger-3")["timestamp"] == 5.0 or reg.get_object("AuditEvent", "ledger-3") is not None
+
+
+def test_key_file_of_unexpected_size_maps_to_unknown_algorithm(tmp_path):
+    v = _vault(tmp_path)
+    v.rotate_master_key(os.urandom(64))
+    retired = next(v.retired_dir.glob("*.key"))
+    retired.write_bytes(os.urandom(17))
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v)
+    assert reg.get_object("KeyVersion", "retired-1")["algorithm"] == "unknown"
+    assert reg.get_object("KeyVersion", "current")["algorithm"] == "inf512-v1"
