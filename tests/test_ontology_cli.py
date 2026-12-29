@@ -199,3 +199,30 @@ def test_describe_defaults_to_home_ontology_file(tmp_path, capsys):
     assert main(["--home", str(home), "ontology", "describe"]) == 0
     schema = json.loads(capsys.readouterr().out)
     assert "Vault" in schema["object_types"]
+
+
+def test_token_file_rejects_oversized(tmp_path):
+    path = tmp_path / "tokens.json"
+    path.write_text(json.dumps({"alice": ROOT_TOK, "pad": "x" * (1024 * 1024 + 1)}), encoding="utf-8")
+    os.chmod(path, 0o600)
+    with pytest.raises(ValueError, match="too large"):
+        _load_ontology_tokens(path)
+
+
+def test_token_file_rejects_malformed_json_without_echoing_contents(tmp_path):
+    path = tmp_path / "tokens.json"
+    path.write_text('{"alice": "' + ROOT_TOK, encoding="utf-8")
+    os.chmod(path, 0o600)
+    with pytest.raises(ValueError) as exc:
+        _load_ontology_tokens(path)
+    assert ROOT_TOK not in str(exc.value)
+
+
+def test_serve_reports_malformed_token_file(tmp_path, capsys):
+    path = tmp_path / "tokens.json"
+    path.write_text("not json " + ROOT_TOK, encoding="utf-8")
+    os.chmod(path, 0o600)
+    rc = main(["--home", str(tmp_path / "home"), "ontology", "serve", "--tokens", str(path), "--port", "0"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "error:" in err and ROOT_TOK not in err
