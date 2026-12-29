@@ -244,3 +244,13 @@ def test_serve_reports_token_path_that_is_a_directory(tmp_path, capsys):
     rc = main(["--home", str(tmp_path / "home"), "ontology", "serve", "--tokens", str(d), "--port", "0"])
     assert rc == 1
     assert "error:" in capsys.readouterr().err
+
+
+def test_serve_reports_non_utf8_token_file(tmp_path, capsys):
+    path = tmp_path / "tokens.json"
+    path.write_bytes(b"\xff\xfe" + ROOT_TOK.encode("utf-8"))
+    os.chmod(path, 0o600)
+    rc = main(["--home", str(tmp_path / "home"), "ontology", "serve", "--tokens", str(path), "--port", "0"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "error:" in err and ROOT_TOK not in err
