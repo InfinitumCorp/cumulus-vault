@@ -236,3 +236,11 @@ def test_serve_rejects_non_object_token_file_without_echoing_contents(tmp_path, 
     assert rc == 1
     err = capsys.readouterr().err
     assert "error:" in err and ROOT_TOK not in err
+
+
+def test_serve_reports_token_path_that_is_a_directory(tmp_path, capsys):
+    d = tmp_path / "tokdir"
+    d.mkdir()
+    rc = main(["--home", str(tmp_path / "home"), "ontology", "serve", "--tokens", str(d), "--port", "0"])
+    assert rc == 1
+    assert "error:" in capsys.readouterr().err
