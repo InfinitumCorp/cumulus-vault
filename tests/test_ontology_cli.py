@@ -254,3 +254,18 @@ def test_serve_reports_non_utf8_token_file(tmp_path, capsys):
     assert rc == 1
     err = capsys.readouterr().err
     assert "error:" in err and ROOT_TOK not in err
+
+
+def test_token_file_rejects_non_string_token_without_echoing_contents(tmp_path):
+    path = _write_tokens(tmp_path / "tokens.json", {"root": 1234567890123456789, "aud": AUD_TOK})
+    with pytest.raises(ValueError) as exc:
+        _load_ontology_tokens(path)
+    assert AUD_TOK not in str(exc.value)
+    assert "1234567890123456789" not in str(exc.value)
+
+
+def test_token_file_rejects_blank_principal(tmp_path):
+    path = _write_tokens(tmp_path / "tokens.json", {"  ": ROOT_TOK})
+    with pytest.raises(ValueError) as exc:
+        _load_ontology_tokens(path)
+    assert ROOT_TOK not in str(exc.value)
