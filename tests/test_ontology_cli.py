@@ -226,3 +226,13 @@ def test_serve_reports_malformed_token_file(tmp_path, capsys):
     assert rc == 1
     err = capsys.readouterr().err
     assert "error:" in err and ROOT_TOK not in err
+
+
+def test_serve_rejects_non_object_token_file_without_echoing_contents(tmp_path, capsys):
+    path = tmp_path / "tokens.json"
+    path.write_text('["' + ROOT_TOK + '"]', encoding="utf-8")
+    os.chmod(path, 0o600)
+    rc = main(["--home", str(tmp_path / "home"), "ontology", "serve", "--tokens", str(path), "--port", "0"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "error:" in err and ROOT_TOK not in err
