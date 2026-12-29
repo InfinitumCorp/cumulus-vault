@@ -191,3 +191,11 @@ def test_serve_periodic_sync_populates_ontology_under_lock(tmp_path):
         assert reg.get_object("KeyVersion", "current")["algorithm"]
     finally:
         server.server_close()
+
+
+def test_describe_defaults_to_home_ontology_file(tmp_path, capsys):
+    home = tmp_path / "home"
+    home.mkdir()
+    assert main(["--home", str(home), "ontology", "describe"]) == 0
+    schema = json.loads(capsys.readouterr().out)
+    assert "Vault" in schema["object_types"]
