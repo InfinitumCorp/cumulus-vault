@@ -249,3 +249,171 @@ def test_retired_keys_with_equal_mtime_are_numbered_by_name(tmp_path):
     again = sorted(o["key_id"] for o in OntologyRegistry(tmp_path / "o.json").search_objects("KeyVersion"))
     assert first == again
     assert {"retired-1", "retired-2", "retired-3"} <= set(first)
+
+
+def test_vault_created_at_is_earliest_ledger_timestamp_and_stable_on_resync(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "a", "1"), label="a")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v, now=time.time())
+    first = reg.get_object("Vault", vault_id(v))["created_at"]
+    expected = min(e["created_at"] for e in v.ledger.entries())
+    assert first == expected
+    v.backup(_src(tmp_path, "b", "2"), label="b")
+    sync_vault(reg, v, now=time.time())
+    assert reg.get_object("Vault", vault_id(v))["created_at"] == first
+
+
+def test_audit_events_match_ledger_entries_one_to_one_and_stay_stable(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "a", "1"), label="a")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v, now=time.time())
+    entries = v.ledger.entries()
+    for e in entries:
+        obj = reg.get_object("AuditEvent", f"ledger-{e['seq']}")
+        assert obj["action"] == e["type"]
+    sync_vault(reg, v, now=time.time())
+    for e in entries:
+        assert reg.get_object("AuditEvent", f"ledger-{e['seq']}")["action"] == e["type"]
+
+
+def test_pruned_label_returns_to_live_when_backed_up_again(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "old", "1"), label="old")
+    v.backup(_src(tmp_path, "new", "2"), label="new")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v)
+    v.prune(keep_last=1, apply=True)
+    sync_vault(reg, v)
+    assert reg.get_object("SecretMetadata", "old")["status"] == "pruned"
+    v.backup(_src(tmp_path, "old2", "3"), label="old")
+    sync_vault(reg, v)
+    assert reg.get_object("SecretMetadata", "old")["status"] == "live"
+    assert reg.get_object("SecretMetadata", "old")["version_count"] >= 1
+
+
+def test_key_versions_tolerate_file_vanishing_mid_sync(tmp_path, monkeypatch):
+    from pathlib import Path
+    from cumulus_vault import ontology_sync
+
+    v = _vault(tmp_path)
+    real = Path.stat
+
+    def flaky(self, *a, **k):
+        if self.name == "current.key" or self == v.key_path:
+            raise FileNotFoundError(self)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "stat", flaky)
+    assert all(k["key_id"] != "current" for k in ontology_sync._key_versions(v, time.time()))
+
+
+def test_repeat_sync_returns_same_counts_with_no_new_links_and_leaves_file_bytes_unchanged(tmp_path):
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "docs", "x"), label="docs")
+    path = tmp_path / "o.json"
+    reg = OntologyRegistry(path)
+    now = v.key_path.stat().st_mtime + 86400
+    first = sync_vault(reg, v, now=now)
+    before = path.read_bytes()
+    second = sync_vault(OntologyRegistry(path), v, now=now)
+    assert first["new_links"] > 0 and second["new_links"] == 0
+    assert {k: v for k, v in second.items() if k != "new_links"} == {k: v for k, v in first.items() if k != "new_links"}
+    assert path.read_bytes() == before
+
+
+def test_sync_never_opens_or_reads_key_files(tmp_path, monkeypatch):
+    import builtins
+    from pathlib import Path
+
+    v = _vault(tmp_path)
+    v.backup(_src(tmp_path, "s1", "alpha"), label="one")
+    v.rotate_master_key(os.urandom(64))
+    key_files = {str(v.key_path.resolve())} | {str(p.resolve()) for p in v.retired_dir.glob("*.key")}
+    assert len(key_files) >= 2
+    touched = []
+    real_open, real_rb, real_rt = builtins.open, Path.read_bytes, Path.read_text
+
+    def spy_open(f, *a, **k):
+        if str(f) in key_files or (isinstance(f, (str, Path)) and str(Path(f).resolve()) in key_files):
+            touched.append(str(f))
+        return real_open(f, *a, **k)
+
+    def spy_rb(self, *a, **k):
+        if str(self.resolve()) in key_files:
+            touched.append(str(self))
+        return real_rb(self, *a, **k)
+
+    def spy_rt(self, *a, **k):
+        if str(self.resolve()) in key_files:
+            touched.append(str(self))
+        return real_rt(self, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", spy_open)
+    monkeypatch.setattr(Path, "read_bytes", spy_rb)
+    monkeypatch.setattr(Path, "read_text", spy_rt)
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v)
+    monkeypatch.undo()
+    assert touched == []
+    assert out["key_versions"] == 2
+
+
+def test_audit_event_without_integer_created_at_gets_zero_timestamp(tmp_path, monkeypatch):
+    v = _vault(tmp_path)
+    entries = [{"seq": 1, "type": "backup", "label": "a"},
+               {"seq": 2, "type": "backup", "label": "b", "created_at": "soon"},
+               {"seq": 3, "type": "backup", "label": "c", "created_at": 42}]
+    monkeypatch.setattr(type(v.ledger), "entries", lambda self: entries)
+    monkeypatch.setattr(Vault, "_pruned_seqs", lambda self, e: set())
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, v, now=500.0)
+    assert reg.get_object("AuditEvent", "ledger-1")["timestamp"] == 0.0
+    assert reg.get_object("AuditEvent", "ledger-2")["timestamp"] == 0.0
+    assert reg.get_object("AuditEvent", "ledger-3")["timestamp"] == 42.0
+    assert reg.get_object("Vault", vault_id(v))["created_at"] == 42.0
+
+
+def test_boolean_created_at_and_seq_are_not_treated_as_integers(tmp_path, monkeypatch):
+    v = _vault(tmp_path)
+    entries = [{"seq": True, "type": "backup", "label": "x", "created_at": 7},
+               {"seq": 5, "type": "backup", "label": "y", "created_at": True}]
+    monkeypatch.setattr(type(v.ledger), "entries", lambda self: entries)
+    monkeypatch.setattr(Vault, "_pruned_seqs", lambda self, e: set())
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v, now=500.0)
+    assert out["audit_events"] == 1 and out["secrets"] == 1
+    assert reg.get_object("AuditEvent", "ledger-5")["timestamp"] == 0.0
+    assert reg.get_object("AuditEvent", "ledger-True") is None
+    assert reg.get_object("SecretMetadata", "x") is None
+    assert reg.get_object("Vault", vault_id(v))["created_at"] == 7.0
+
+
+def test_non_backup_entries_become_audit_events_but_never_secret_metadata(tmp_path, monkeypatch):
+    v = _vault(tmp_path)
+    entries = [{"seq": 1, "type": "backup", "label": "ok", "created_at": 10},
+               {"seq": 2, "type": "prune", "label": "ok", "created_at": 20},
+               {"seq": 3, "type": "restore", "label": "other", "created_at": 30}]
+    monkeypatch.setattr(type(v.ledger), "entries", lambda self: entries)
+    monkeypatch.setattr(Vault, "_pruned_seqs", lambda self, e: set())
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v)
+    assert out["secrets"] == 1 and out["audit_events"] == 3
+    assert reg.get_object("SecretMetadata", "other") is None
+    assert reg.get_object("SecretMetadata", "ok")["version_count"] == 1
+    assert reg.get_object("AuditEvent", "ledger-3")["action"] == "restore"
+
+
+def test_second_vault_does_not_overwrite_metadata_of_label_owned_by_first(tmp_path):
+    a = _vault(tmp_path / "a") if (tmp_path / "a").mkdir() is None else None
+    b = _vault(tmp_path / "b") if (tmp_path / "b").mkdir() is None else None
+    a.backup(_src(tmp_path, "s1", "1"), label="docs")
+    a.backup(_src(tmp_path, "s2", "2"), label="docs")
+    b.backup(_src(tmp_path, "s3", "3"), label="docs")
+    reg = OntologyRegistry(tmp_path / "o.json")
+    sync_vault(reg, a, now=time.time())
+    sync_vault(reg, b, now=time.time())
+    assert reg.get_object("SecretMetadata", "docs")["version_count"] == 2
+    owners = [lk["source_pk"] for lk in reg.links if lk["link_type"] == "Vault-contains-SecretMetadata"]
+    assert owners == [vault_id(a)]

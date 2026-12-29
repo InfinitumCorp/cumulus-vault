@@ -13,6 +13,10 @@ Mapping (all read-only on the vault; key files are only ``stat``-ed, never read)
 Objects are upserted and never deleted, so history survives a prune. The sync is idempotent.
 KeyVersions are not linked to SecretMetadata because a backup does not record which key
 sealed it; inventing that link would be false provenance.
+
+Known limit: KeyVersion ids ("current", "retired-N") and AuditEvent ids ("ledger-<seq>") are not
+namespaced per vault, so sync one vault per registry file; syncing a second vault into the same
+registry overwrites those objects. SecretMetadata is protected (see sync_vault).
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ import time
 from typing import Any
 
 from .ledger import is_int
-from .ontology import OntologyRegistry
+from .ontology import OntologyRegistry, SchemaError
 from .vault import Vault
 
 _KEY_FORMATS = {64: "inf512-v1", 32: "legacy-256"}
@@ -31,20 +35,36 @@ def vault_id(vault: Vault) -> str:
     return hashlib.sha256(str(vault.home.resolve()).encode()).hexdigest()[:16]
 
 
+def _entry_ts(entry: dict[str, Any]) -> float | None:
+    """Ledger created_at as float, or None when absent/non-integer (bools rejected)."""
+    v = entry.get("created_at")
+    return float(v) if is_int(v) else None
+
+
 def _age_days(mtime: float, now: float) -> int:
     return max(0, int((now - mtime) // 86400))
 
 
+def _stat_or_none(path):
+    try:
+        return path.stat()
+    except OSError:  # file rotated away mid-sync
+        return None
+
+
 def _key_versions(vault: Vault, now: float) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
-    retired = sorted(vault.retired_dir.glob("*.key"), key=lambda p: (p.stat().st_mtime, p.name)) \
-        if vault.retired_dir.is_dir() else []
-    for i, path in enumerate(retired, start=1):
-        st = path.stat()
+    stats = []
+    if vault.retired_dir.is_dir():
+        for path in vault.retired_dir.glob("*.key"):
+            st = _stat_or_none(path)
+            if st is not None:
+                stats.append((st.st_mtime, path.name, st))
+    for i, (_, _, st) in enumerate(sorted(stats, key=lambda t: (t[0], t[1])), start=1):
         found.append({"key_id": f"retired-{i}", "rotation_age_days": _age_days(st.st_mtime, now),
                       "algorithm": _KEY_FORMATS.get(st.st_size, "unknown")})
-    if vault.key_path.exists():
-        st = vault.key_path.stat()
+    st = _stat_or_none(vault.key_path)
+    if st is not None:
         found.append({"key_id": "current", "rotation_age_days": _age_days(st.st_mtime, now),
                       "algorithm": _KEY_FORMATS.get(st.st_size, "unknown")})
     return found
@@ -56,7 +76,7 @@ def sync_vault(registry: OntologyRegistry, vault: Vault, *, now: float | None = 
     entries = vault.ledger.entries()
     pruned = vault._pruned_seqs(entries)
     vid = vault_id(vault)
-    created = min((float(e["created_at"]) for e in entries if is_int(e.get("created_at"))), default=now)
+    created = min((t for t in map(_entry_ts, entries) if t is not None), default=now)
     registry.put_object("Vault", {"vault_id": vid, "name": vault.home.resolve().name or "vault", "created_at": created})
 
     labels: dict[str, dict[str, int]] = {}
@@ -71,14 +91,19 @@ def sync_vault(registry: OntologyRegistry, vault: Vault, *, now: float | None = 
     linked = {(lk["source_pk"], lk["target_pk"]) for lk in registry.links
               if lk["link_type"] == "Vault-contains-SecretMetadata"}
     new_links = 0
+    owned_elsewhere = {lk["target_pk"] for lk in registry.links
+                       if lk["link_type"] == "Vault-contains-SecretMetadata" and lk["source_pk"] != vid}
     for label, c in sorted(labels.items()):
+        if label in owned_elsewhere:
+            # one-to-many: never overwrite metadata owned by another vault
+            continue
         registry.put_object("SecretMetadata", {"secret_name": label, "version_count": c["total"],
                                                "status": "live" if c["live"] else "pruned"})
         if (vid, label) not in linked:
             try:
                 registry.link_objects("Vault-contains-SecretMetadata", vid, label)
                 new_links += 1
-            except Exception:
+            except SchemaError:
                 # one-to-many: a label already owned by another vault stays with it
                 pass
 
@@ -90,7 +115,7 @@ def sync_vault(registry: OntologyRegistry, vault: Vault, *, now: float | None = 
     for e in entries:
         if not is_int(e.get("seq")) or not isinstance(e.get("type"), str):
             continue
-        ts = float(e["created_at"]) if is_int(e.get("created_at")) else 0.0
+        ts = _entry_ts(e) or 0.0
         registry.put_object("AuditEvent", {"event_id": f"ledger-{e['seq']}", "action": e["type"], "timestamp": ts})
         events += 1
     for up, how, down in (("vault:ledger", "sync_vault: backup labels", "SecretMetadata"),
