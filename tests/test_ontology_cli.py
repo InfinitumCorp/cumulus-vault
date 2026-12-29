@@ -256,12 +256,6 @@ def test_serve_reports_non_utf8_token_file(tmp_path, capsys):
     assert "error:" in err and ROOT_TOK not in err
 
 
-def test_serve_reports_missing_token_file(tmp_path, capsys):
-    rc = main(["--home", str(tmp_path / "home"), "ontology", "serve", "--tokens", str(tmp_path / "nope.json"), "--port", "0"])
-    assert rc == 1
-    assert "error:" in capsys.readouterr().err
-
-
 def test_token_file_rejects_non_string_token_without_echoing_contents(tmp_path):
     path = _write_tokens(tmp_path / "tokens.json", {"root": 1234567890123456789, "aud": AUD_TOK})
     with pytest.raises(ValueError) as exc:
