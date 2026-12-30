@@ -417,3 +417,17 @@ def test_second_vault_does_not_overwrite_metadata_of_label_owned_by_first(tmp_pa
     assert reg.get_object("SecretMetadata", "docs")["version_count"] == 2
     owners = [lk["source_pk"] for lk in reg.links if lk["link_type"] == "Vault-contains-SecretMetadata"]
     assert owners == [vault_id(a)]
+
+
+def test_backup_entries_with_empty_or_non_string_label_never_become_secret_metadata(tmp_path, monkeypatch):
+    v = _vault(tmp_path)
+    entries = [{"seq": 1, "type": "backup", "label": "", "created_at": 10},
+               {"seq": 2, "type": "backup", "label": 7, "created_at": 20},
+               {"seq": 3, "type": "backup", "created_at": 30},
+               {"seq": 4, "type": "backup", "label": "real", "created_at": 40}]
+    monkeypatch.setattr(type(v.ledger), "entries", lambda self: entries)
+    monkeypatch.setattr(Vault, "_pruned_seqs", lambda self, e: set())
+    reg = OntologyRegistry(tmp_path / "o.json")
+    out = sync_vault(reg, v)
+    assert out["secrets"] == 1 and out["audit_events"] == 4
+    assert {lk["target_pk"] for lk in reg.links if lk["link_type"] == "Vault-contains-SecretMetadata"} == {"real"}
