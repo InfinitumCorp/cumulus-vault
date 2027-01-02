@@ -365,3 +365,9 @@ def test_audit_limit_invalid_rejected(surface, bad):
     with pytest.raises(AgentToolError) as e:
         surface.call_tool("alice", "ontology_audit", {"limit": bad})
     assert e.value.status == 400
+
+
+def test_lineage_tool_rejects_bad_max_depth(surface):
+    for bad in (0, -1, True, "2"):
+        with pytest.raises(AgentToolError):
+            surface.call_tool("alice", "ontology_lineage", {"node": "access_count", "max_depth": bad})
