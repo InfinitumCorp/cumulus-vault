@@ -270,7 +270,7 @@ def test_http_rejects_nonfinite_and_pathologically_nested_json(http, raw):
     assert status == 400 and body == {"error": "Body is not valid JSON."}
 
 
-@pytest.mark.parametrize("value", ["1_0", "+2", "-1", "abc"])
+@pytest.mark.parametrize("value", ["1_0", "+2", "-1", "abc", "1 2", "0x2", "2.0"])
 def test_http_rejects_malformed_content_length(http, value):
     import http.client as hc
     from urllib.parse import urlparse
