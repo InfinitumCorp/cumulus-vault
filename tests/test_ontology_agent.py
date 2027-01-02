@@ -371,3 +371,11 @@ def test_lineage_tool_rejects_bad_max_depth(surface):
     for bad in (0, -1, True, "2"):
         with pytest.raises(AgentToolError):
             surface.call_tool("alice", "ontology_lineage", {"node": "access_count", "max_depth": bad})
+
+
+@pytest.mark.parametrize("key,bad", [("max_depth", 0), ("max_depth", -1), ("max_depth", True), ("max_depth", "2"),
+                                      ("max_paths", 0), ("max_paths", 101), ("max_paths", 1.5), ("max_paths", True)])
+def test_find_paths_rejects_bad_bounds(surface, key, bad):
+    args = {"source_type": "KeyVersion", "source_pk": "k1", "target_type": "KeyVersion", "target_pk": "k1", key: bad}
+    with pytest.raises(AgentToolError):
+        surface.call_tool("alice", "ontology_find_paths", args)
