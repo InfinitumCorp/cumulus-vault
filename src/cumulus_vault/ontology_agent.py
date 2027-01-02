@@ -217,6 +217,8 @@ class OntologyAgentSurface:
 
     def _t_lineage(self, principal: str, node: str, direction: str = "impact",
                    max_depth: int | None = None) -> list[dict[str, Any]]:
+        if direction not in ("impact", "upstream"):
+            raise AgentToolError("direction must be 'impact' or 'upstream'")
         if direction == "upstream":
             rows = self.registry.upstream_lineage(node)
             return [r for r in rows if max_depth is None or r["depth"] <= max_depth]
