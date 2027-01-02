@@ -270,7 +270,7 @@ def test_http_rejects_nonfinite_and_pathologically_nested_json(http, raw):
     assert status == 400 and body == {"error": "Body is not valid JSON."}
 
 
-@pytest.mark.parametrize("value", ["1_0", "+2", "-1", "abc"])
+@pytest.mark.parametrize("value", ["1_0", "+2", "-1", "abc", "1 2", "0x2", "2.0"])
 def test_http_rejects_malformed_content_length(http, value):
     import http.client as hc
     from urllib.parse import urlparse
@@ -344,3 +344,10 @@ def test_call_tool_non_string_name_is_404_not_typeerror(surface, bad_name):
     with pytest.raises(AgentToolError) as ei:
         surface.call_tool("alice", bad_name)
     assert ei.value.status == 404
+
+
+@pytest.mark.parametrize("bad", [-1, 201, 10**9, 1.5, "5", True])
+def test_search_limit_out_of_range_rejected(surface, bad):
+    with pytest.raises(AgentToolError) as e:
+        surface.call_tool("alice", "ontology_search", {"object_type": "Vault", "limit": bad})
+    assert e.value.status == 400
