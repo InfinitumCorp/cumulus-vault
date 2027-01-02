@@ -404,3 +404,10 @@ def test_aggregate_rejects_invalid_arguments(surface, args):
 def test_aggregate_unknown_metric_rejected(surface):
     with pytest.raises(AgentToolError):
         surface.call_tool("alice", "ontology_aggregate", {"metric": "no_such_metric"})
+
+
+@pytest.mark.parametrize("bad", ["downstream", "", None, 1, "UPSTREAM"])
+def test_lineage_tool_rejects_unknown_direction(surface, bad):
+    with pytest.raises(AgentToolError) as e:
+        surface.call_tool("alice", "ontology_lineage", {"node": "access_count", "direction": bad})
+    assert e.value.status == 400
