@@ -351,3 +351,17 @@ def test_search_limit_out_of_range_rejected(surface, bad):
     with pytest.raises(AgentToolError) as e:
         surface.call_tool("alice", "ontology_search", {"object_type": "Vault", "limit": bad})
     assert e.value.status == 400
+
+
+@pytest.mark.parametrize("bad", [-1, 1.5, "0", True, None])
+def test_search_offset_invalid_rejected(surface, bad):
+    with pytest.raises(AgentToolError) as e:
+        surface.call_tool("alice", "ontology_search", {"object_type": "Vault", "offset": bad})
+    assert e.value.status == 400
+
+
+@pytest.mark.parametrize("bad", [0, -1, 201, 1.5, "5", True])
+def test_audit_limit_invalid_rejected(surface, bad):
+    with pytest.raises(AgentToolError) as e:
+        surface.call_tool("alice", "ontology_audit", {"limit": bad})
+    assert e.value.status == 400
