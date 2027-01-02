@@ -379,3 +379,9 @@ def test_find_paths_rejects_bad_bounds(surface, key, bad):
     args = {"source_type": "KeyVersion", "source_pk": "k1", "target_type": "KeyVersion", "target_pk": "k1", key: bad}
     with pytest.raises(AgentToolError):
         surface.call_tool("alice", "ontology_find_paths", args)
+
+
+@pytest.mark.parametrize("depth", [0, -1])
+def test_neighbours_rejects_non_positive_depth(surface, depth):
+    with pytest.raises(AgentToolError):
+        surface.call_tool("alice", "ontology_neighbours", {"object_type": "KeyVersion", "pk": "k1", "depth": depth})
