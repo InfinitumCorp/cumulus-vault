@@ -344,3 +344,10 @@ def test_call_tool_non_string_name_is_404_not_typeerror(surface, bad_name):
     with pytest.raises(AgentToolError) as ei:
         surface.call_tool("alice", bad_name)
     assert ei.value.status == 404
+
+
+@pytest.mark.parametrize("bad", [-1, 201, 10**9, 1.5, "5", True])
+def test_search_limit_out_of_range_rejected(surface, bad):
+    with pytest.raises(AgentToolError) as e:
+        surface.call_tool("alice", "ontology_search", {"object_type": "Vault", "limit": bad})
+    assert e.value.status == 400
