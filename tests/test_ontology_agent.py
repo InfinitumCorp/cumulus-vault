@@ -385,3 +385,22 @@ def test_find_paths_rejects_bad_bounds(surface, key, bad):
 def test_neighbours_rejects_non_positive_depth(surface, depth):
     with pytest.raises(AgentToolError):
         surface.call_tool("alice", "ontology_neighbours", {"object_type": "KeyVersion", "pk": "k1", "depth": depth})
+
+
+@pytest.mark.parametrize("args", [
+    {"metric": "rotation_age", "agg": "median"},
+    {"metric": "rotation_age", "agg": 5},
+    {"metric": "rotation_age", "filters": "x"},
+    {"metric": "rotation_age", "group_by": 7},
+    {"metric": 3},
+    {},
+])
+def test_aggregate_rejects_invalid_arguments(surface, args):
+    with pytest.raises(AgentToolError) as e:
+        surface.call_tool("alice", "ontology_aggregate", args)
+    assert e.value.status in (400, 404, 422)
+
+
+def test_aggregate_unknown_metric_rejected(surface):
+    with pytest.raises(AgentToolError):
+        surface.call_tool("alice", "ontology_aggregate", {"metric": "no_such_metric"})
